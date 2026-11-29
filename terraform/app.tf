@@ -48,6 +48,7 @@ resource "aws_ecs_task_definition" "api" {
     portMappings = [{ containerPort = 8000, protocol = "tcp" }]
     readonlyRootFilesystem = true
     environment = [
+      { name = "BI_AGENT_ENV", value = "production" },
       { name = "BI_AGENT_LLM", value = "bedrock" },
       { name = "BI_AGENT_BEDROCK_REGION", value = var.region },
       { name = "BI_AGENT_EXECUTOR_URL", value = "http://executor.${aws_service_discovery_private_dns_namespace.internal.name}:8100" },
@@ -55,6 +56,7 @@ resource "aws_ecs_task_definition" "api" {
     ]
     secrets = [
       { name = "BI_AGENT_EXECUTOR_SERVICE_SECRET", valueFrom = aws_secretsmanager_secret.executor_service.arn },
+      { name = "BI_AGENT_API_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.api_client.arn },
     ]
     logConfiguration = {
       logDriver = "awslogs"
@@ -160,7 +162,7 @@ resource "aws_ecs_task_definition" "executor" {
   network_mode             = "awsvpc"
   cpu                      = "1024"
   memory                   = "2048"
-  execution_role_arn       = aws_iam_role.execution.arn
+  execution_role_arn       = aws_iam_role.execution_executor.arn
   task_role_arn            = aws_iam_role.executor_task.arn
 
   runtime_platform {
@@ -176,12 +178,14 @@ resource "aws_ecs_task_definition" "executor" {
     portMappings           = [{ containerPort = 8100, protocol = "tcp" }]
     readonlyRootFilesystem = true
     environment = [
+      { name = "BI_AGENT_ENV", value = "production" },
       { name = "BI_AGENT_IDP_URL", value = var.idp_url },
       { name = "BI_AGENT_QUERY_ROLE_ARN", value = aws_iam_role.query.arn },
       { name = "BI_AGENT_WORKGROUP", value = aws_redshiftserverless_workgroup.main.workgroup_name },
     ]
     secrets = [
       { name = "BI_AGENT_EXECUTOR_SERVICE_SECRET", valueFrom = aws_secretsmanager_secret.executor_service.arn },
+      { name = "BI_AGENT_SECURITY_STORE", valueFrom = aws_secretsmanager_secret.security_store.arn },
     ]
     logConfiguration = {
       logDriver = "awslogs"

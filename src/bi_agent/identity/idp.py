@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from bi_agent.config import forbid_demo
 from bi_agent.identity.tokens import (
     API_AUDIENCE,
     EXCHANGE_TTL_S,
@@ -41,6 +42,7 @@ DEMO_USERS = {
 
 class IdentityProvider:
     def __init__(self, private_key: Ed25519PrivateKey | None = None, clients: dict[str, str] | None = None):
+        forbid_demo("the demo identity provider (username-only login)")
         self._key = private_key or Ed25519PrivateKey.generate()
         self.public_key = self._key.public_key()
         self._clients = clients or {"bi-agent-api": os.environ.get("BI_AGENT_API_CLIENT_SECRET", "dev-api-secret")}
@@ -81,8 +83,9 @@ class ExchangeIn(BaseModel):
 
 
 def create_idp_app(idp: IdentityProvider | None = None) -> FastAPI:
+    forbid_demo("the demo identity provider (username-only login)")
     idp = idp or IdentityProvider()
-    app = FastAPI(title="Demo identity provider", version="1.2.1")
+    app = FastAPI(title="Demo identity provider", version="1.2.2")
     app.state.idp = idp
 
     @app.get("/public-key")

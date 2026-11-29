@@ -38,6 +38,7 @@ class Metric:
     components: tuple[str, ...] = ()   # metrics whose sum equals this one (for decomposition)
     restricted_roles: tuple[str, ...] = ()  # roles required in addition to normal scope
     unit: str = "USD"
+    requires_case: bool = False  # case-scoped investigation metric: data limited to ONE assigned case
 
 
 DIMENSIONS: dict[str, Dimension] = {
@@ -102,6 +103,13 @@ METRICS: dict[str, Metric] = {
             synonyms=("fraud loss", "fraud losses", "fraud exposure"),
             restricted_roles=("fraud_analyst", "risk_manager", "cfo"),
         ),
+        Metric(
+            "case_fraud_loss", "v1", "fraud",
+            "Confirmed losses on alerts linked to one fraud investigation case",
+            "fact_fraud_case_alerts", "sum", "confirmed_loss_usd", date_column="alert_date",
+            allowed_dimensions=("state_code", "product"), synonyms=("case losses", "case fraud loss"),
+            restricted_roles=("fraud_analyst",), requires_case=True,
+        ),
     ]
 }
 
@@ -126,7 +134,16 @@ FACT_COLUMNS: dict[str, tuple[str, ...]] = {
         "alert_date", "region_id", "product_id", "segment_id", "alert_count", "confirmed_loss_usd",
         "customer_count",
     ),
+    "fact_fraud_case_alerts": (
+        "case_id", "alert_date", "region_id", "product_id", "segment_id", "alert_count", "confirmed_loss_usd",
+        "customer_count",
+    ),
 }
+# Column that carries the population (distinct customers / loans) used by disclosure control.
+POPULATION_COLUMN = {"fact_daily_card_revenue": "customer_count", "fact_loan_snapshot": "loan_count",
+                     "fact_fraud_alerts": "customer_count", "fact_fraud_case_alerts": "customer_count"}
+DATE_COLUMN = {"fact_daily_card_revenue": "business_date", "fact_loan_snapshot": "reporting_date",
+               "fact_fraud_alerts": "alert_date", "fact_fraud_case_alerts": "alert_date"}
 DIM_COLUMNS: dict[str, tuple[str, ...]] = {
     "dim_region": ("region_id", "state_code", "state_name", "sales_region"),
     "dim_product": ("product_id", "product_name", "product_line"),

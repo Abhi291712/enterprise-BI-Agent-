@@ -12,7 +12,6 @@ snapshot override; identity comes only from the verified token.
 from __future__ import annotations
 
 import hmac
-import os
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -21,6 +20,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from bi_agent.config import secret as config_secret
 from bi_agent.contracts import AnalyticalRequest
 from bi_agent.executor import QueryCancelled, QueryTimeout
 from bi_agent.executor_service.core import ExecResult, ExecutorCore, ExecutorError
@@ -63,10 +63,10 @@ def result_json(r: ExecResult) -> dict:
 
 
 def create_executor_app(core: ExecutorCore, service_secret: str | None = None) -> FastAPI:
-    secret = service_secret or os.environ.get("BI_AGENT_EXECUTOR_SERVICE_SECRET", "")
+    secret = service_secret or config_secret("BI_AGENT_EXECUTOR_SERVICE_SECRET")
     if not secret:
         raise RuntimeError("BI_AGENT_EXECUTOR_SERVICE_SECRET must be set")
-    app = FastAPI(title="BI agent SQL executor", version="1.2.1")
+    app = FastAPI(title="BI agent SQL executor", version="1.2.2")
     app.state.core = core
 
     def service_auth(x_service_auth: str | None = Header(None, alias="X-Service-Auth")) -> None:

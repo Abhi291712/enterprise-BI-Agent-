@@ -143,6 +143,18 @@ resource "aws_secretsmanager_secret" "executor_service" {
   kms_key_id = aws_kms_key.main.arn
 }
 
+resource "aws_secretsmanager_secret" "api_client" {
+  name       = "bi-agent/${var.environment}/api-token-exchange-client"
+  kms_key_id = aws_kms_key.main.arn
+}
+
+# v1.2.2: PostgreSQL DSN of the shared executor security store (privacy history, reservations,
+# idempotency ledger, token use counters, execution budgets) on Aurora. Executor-only.
+resource "aws_secretsmanager_secret" "security_store" {
+  name       = "bi-agent/${var.environment}/executor-security-store-dsn"
+  kms_key_id = aws_kms_key.main.arn
+}
+
 data "aws_iam_policy_document" "ecs_assume" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -166,13 +178,41 @@ resource "aws_iam_role_policy_attachment" "execution" {
 data "aws_iam_policy_document" "execution_secrets" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.executor_service.arn]
+    resources = [aws_secretsmanager_secret.executor_service.arn, aws_secretsmanager_secret.api_client.arn]
   }
 
   statement {
     actions   = ["kms:Decrypt"]
     resources = [aws_kms_key.main.arn]
   }
+}
+
+# Separate execution role for the executor task so only it can pull the security-store DSN.
+resource "aws_iam_role" "execution_executor" {
+  name               = "bi-agent-${var.environment}-execution-executor"
+  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "execution_executor" {
+  role       = aws_iam_role.execution_executor.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+data "aws_iam_policy_document" "execution_executor_secrets" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.executor_service.arn, aws_secretsmanager_secret.security_store.arn]
+  }
+
+  statement {
+    actions   = ["kms:Decrypt"]
+    resources = [aws_kms_key.main.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "execution_executor_secrets" {
+  role   = aws_iam_role.execution_executor.id
+  policy = data.aws_iam_policy_document.execution_executor_secrets.json
 }
 
 resource "aws_iam_role_policy" "execution_secrets" {
@@ -195,10 +235,19 @@ data "aws_iam_policy_document" "agent" {
     resources = length(var.allowed_model_arns) > 0 ? var.allowed_model_arns : ["arn:aws:bedrock:${var.region}::foundation-model/none"]
   }
 
+  # v1.2.2: prefix-scoped. The API writes authorized result artifacts and reads rendered
+  # reports (which it streams only after an authorization check on every read). It never
+  # hands out presigned URLs and cannot read other prefixes.
   statement {
-    sid       = "Artifacts"
-    actions   = ["s3:GetObject", "s3:PutObject"]
-    resources = ["${aws_s3_bucket.artifacts.arn}/*"]
+    sid       = "WriteResultArtifacts"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/results/*"]
+  }
+
+  statement {
+    sid       = "ReadRenderedReports"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/reports/*"]
   }
 
   statement {
@@ -247,12 +296,53 @@ resource "aws_iam_role_policy" "executor_task" {
 # ---------------------------------------------------------------- identity-enhanced query role
 # Assumable ONLY by the executor task role, with sts:SetContext carrying the user's
 # Identity Center context, so Redshift applies RLS, masking and grants to the real user.
+#
+# v1.2.2: the trust policy REQUIRES a trusted identity context. AssumeRole must carry an
+# Identity Center context assertion (ProvidedContexts, provider
+# arn:aws:iam::aws:contextProvider/IdentityCenter) from THIS instance and application, for a
+# user in THIS identity store. StringEquals on a missing key evaluates to false, so a call
+# without identity context is denied. Validated by static tests only - not against AWS.
 data "aws_iam_policy_document" "query_trust" {
   statement {
-    actions = ["sts:AssumeRole", "sts:SetContext"]
+    sid     = "AssumeOnlyWithIdentityCenterContext"
+    actions = ["sts:AssumeRole"]
     principals {
       type        = "AWS"
       identifiers = [aws_iam_role.executor_task.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "identitycenter:InstanceArn"
+      values   = [var.identity_center_instance_arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "identitycenter:ApplicationArn"
+      values   = [var.identity_center_application_arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "identitystore:IdentityStoreArn"
+      values   = [var.identity_store_arn]
+    }
+    condition {
+      test     = "Null"
+      variable = "identitystore:UserId"
+      values   = ["false"]
+    }
+  }
+
+  statement {
+    sid     = "SetContextOnlyWithIdentityCenterContext"
+    actions = ["sts:SetContext"]
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.executor_task.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "identitycenter:InstanceArn"
+      values   = [var.identity_center_instance_arn]
     }
   }
 }
@@ -296,9 +386,15 @@ data "aws_iam_policy_document" "report_worker" {
   }
 
   statement {
-    sid       = "ResultsInReportsOut"
-    actions   = ["s3:GetObject", "s3:PutObject"]
-    resources = ["${aws_s3_bucket.artifacts.arn}/results/*", "${aws_s3_bucket.artifacts.arn}/reports/*"]
+    sid       = "ReadResultArtifacts"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/results/*"]
+  }
+
+  statement {
+    sid       = "WriteReports"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/reports/*"]
   }
 
   statement {

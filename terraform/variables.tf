@@ -54,3 +54,31 @@ variable "idp_url" {
   type        = string
   default     = "https://idp.bank.example"
 }
+
+# ---------------------------------------------------------------- trusted identity propagation (v1.2.2)
+variable "identity_center_instance_arn" {
+  description = "IAM Identity Center instance ARN required in the query role trust policy"
+  type        = string
+  validation {
+    condition     = can(regex("^arn:aws:sso:::instance/ssoins-[0-9a-f]+$", var.identity_center_instance_arn))
+    error_message = "Must be an IAM Identity Center instance ARN."
+  }
+}
+
+variable "identity_center_application_arn" {
+  description = "Identity Center customer-managed application ARN for the BI agent (trusted token issuer app)"
+  type        = string
+  validation {
+    condition     = can(regex("^arn:aws:sso::[0-9]{12}:application/ssoins-[0-9a-f]+/apl-[0-9a-f]+$", var.identity_center_application_arn))
+    error_message = "Must be an Identity Center application ARN."
+  }
+}
+
+variable "identity_store_arn" {
+  description = "Identity store ARN whose users may be propagated to Redshift"
+  type        = string
+  validation {
+    condition     = can(regex("^arn:aws:identitystore::[0-9]{12}:identitystore/d-[0-9a-f]+$", var.identity_store_arn))
+    error_message = "Must be an identity store ARN."
+  }
+}

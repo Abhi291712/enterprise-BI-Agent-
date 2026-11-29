@@ -69,3 +69,56 @@ def test_executor_is_a_separate_task_with_its_own_role():
     assert "aws_iam_role.agent.arn" in tds["api"]
     assert "aws_iam_role.report_worker.arn" in tds["report_worker"]
     assert "executor_task" not in tds["api"]
+
+
+# ---------------------------------------------------------------- v1.2.2
+def _statements(body: str) -> list[dict]:
+    st = json.loads(body).get("statement", [])
+    return st if isinstance(st, list) else [st]
+
+
+def test_query_role_trust_requires_identity_center_context(docs):
+    sts = _statements(docs["query_trust"])
+    assume = [s for s in sts if "sts:AssumeRole" in json.dumps(s.get("actions"))]
+    assert len(assume) == 1
+    conds = json.dumps(assume[0].get("condition"))
+    for key in ("identitycenter:InstanceArn", "identitycenter:ApplicationArn", "identitystore:IdentityStoreArn",
+                "identitystore:UserId"):
+        assert key in conds, key
+    assert "StringEquals" in conds  # fails closed when the context key is absent
+    for s in sts:  # every trust statement is conditioned on Identity Center
+        assert "identitycenter:InstanceArn" in json.dumps(s.get("condition")), s.get("sid")
+
+
+def test_s3_access_is_prefix_scoped(docs):
+    def grants(doc):
+        out = set()
+        for s in _statements(docs[doc]):
+            acts = json.dumps(s.get("actions"))
+            res = json.dumps(s.get("resources"))
+            if "s3:" in acts:
+                for a in ("s3:GetObject", "s3:PutObject"):
+                    if a in acts:
+                        for prefix in ("results/*", "reports/*"):
+                            if prefix in res:
+                                out.add((a, prefix))
+                        assert "artifacts.arn}/*" not in res, f"{doc}: bucket-wide object access"
+        return out
+    assert grants("agent") == {("s3:PutObject", "results/*"), ("s3:GetObject", "reports/*")}
+    assert grants("report_worker") == {("s3:GetObject", "results/*"), ("s3:PutObject", "reports/*")}
+
+
+def test_bucket_policy_tls_only_and_task_roles_only(docs):
+    body = docs["artifacts_bucket"]
+    assert "aws:SecureTransport" in body and "aws:PrincipalArn" in body
+    assert "aws_iam_role.agent.arn" in body and "aws_iam_role.report_worker.arn" in body
+
+
+def test_security_store_secret_is_executor_only(docs):
+    assert "security_store" in docs["execution_executor_secrets"]
+    assert "security_store" not in docs["execution_secrets"]
+
+
+def test_tasks_run_in_production_mode():
+    app = (TF / "app.tf").read_text()
+    assert app.count('"BI_AGENT_ENV", value = "production"') == 2

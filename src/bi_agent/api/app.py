@@ -23,6 +23,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from bi_agent.config import forbid_demo
 from bi_agent.conversation.store import Forbidden, NotFound, TurnStatus, VersionConflict
 from bi_agent.executor_service.client import AccessDenied
 from bi_agent.feedback.loop import FeedbackLoop, ReviewError
@@ -83,9 +84,10 @@ def create_app(stack: Stack | None = None, sync: bool | None = None) -> FastAPI:
     pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bi-run")
     feedback = FeedbackLoop(agent.retriever)
     reports = ReportService(agent.store)
-    app = FastAPI(title="Enterprise BI Agent", version="1.2.1")
+    app = FastAPI(title="Enterprise BI Agent", version="1.2.2")
     app.state.stack, app.state.feedback, app.state.reports = stack, feedback, reports
     if stack.idp is not None:  # local mode: demo login lives in its own app object, not in the API
+        forbid_demo("the in-process demo login")
         app.mount("/idp", create_idp_app(stack.idp))
     bearer = HTTPBearer(auto_error=False)
 

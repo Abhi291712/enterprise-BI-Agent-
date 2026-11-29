@@ -1,4 +1,4 @@
-# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2.1)
+# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2.2)
 
 A governed natural-language analytics agent for a US regional bank. Business users ask questions in plain
 English across a multi-turn conversation; the agent turns them into **certified metric requests** (compiled
@@ -7,7 +7,11 @@ measured changes, and returns evidence-linked answers, charts and approval-gated
 
 The design is in [`docs/architecture.md`](docs/architecture.md) (master architecture v1.2, frozen) and
 [`docs/v1.2.1-executor-isolation.md`](docs/v1.2.1-executor-isolation.md) (security correction: the SQL executor
-as an independently enforced service). This repository implements it end to end against a local synthetic warehouse.
+as an independently enforced service), and [`docs/v1.2.2-security-hardening.md`](docs/v1.2.2-security-hardening.md)
+(exploratory disclosure control, shared transactional security store across executor replicas, case-level
+isolation, fail-closed production mode, budgets, artifact authorization, identity-context trust policy; with
+actual test results and an exact local-vs-AWS table). This repository implements it end to end against a local
+synthetic warehouse.
 
 **Shape:** a modular monolith (API, LangGraph agent, conversation, schema RAG, semantic compiler) with two
 selectively isolated components — the **SQL executor** (the only path to data; verifies the user's run-bound token,
@@ -126,8 +130,11 @@ that a real model is accurate.
 - DuckDB RLS views emulate Redshift RLS; a demo IdP and a shared service secret stand in for the enterprise IdP,
   IAM Identity Center token exchange and SigV4/mTLS. Trusted identity propagation is modeled (run-bound executor
   tokens, separate `executor_task` and `query` roles) but not wired to AWS.
-- The disclosure population uses max daily distinct customers as a conservative proxy; production needs
-  privacy-aware distinct counts in the marts.
-- Stores (conversations, executor ledger, entitlements, audit) are in-memory; Aurora schemas, the durable LangGraph
-  checkpointer and the SQS report worker loop are the production path.
+- The disclosure population uses max daily distinct customers as a proxy; production needs privacy-aware
+  distinct counts in the marts.
+- Executor security state (privacy history, reservations, idempotency ledger, token uses, budgets) is in a shared
+  transactional store (PostgreSQL / SQLite). Conversations, entitlements, the result cache and audit are still
+  in-memory per process; Aurora, the durable LangGraph checkpointer and the SQS worker loop are the production path.
+- `BI_AGENT_ENV=production` fails closed and cannot start until the enterprise identity (Identity Center) and
+  Redshift Data API adapters exist. Full list: [`docs/v1.2.2-security-hardening.md`](docs/v1.2.2-security-hardening.md) §5.
 - Reports render HTML; PDF export and QuickSight integration are not implemented.

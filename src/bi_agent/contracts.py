@@ -8,6 +8,7 @@ deterministic code applies them.
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from enum import Enum
 from typing import Annotated, Literal, Union
@@ -79,6 +80,13 @@ class AnalyticalRequest(Strict):
     ranking: Ranking | None = None
     route: Route = Route.CERTIFIED
     case_id: str | None = None  # fraud investigation path only
+
+    @field_validator("case_id")
+    @classmethod
+    def _case_format(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"CASE-\d{1,10}", v):
+            raise ValueError("case_id must look like CASE-1234")
+        return v
 
     @model_validator(mode="after")
     def _check(self) -> "AnalyticalRequest":

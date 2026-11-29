@@ -110,3 +110,44 @@ resource "aws_sqs_queue" "reports" {
   kms_master_key_id          = aws_kms_key.main.arn
   visibility_timeout_seconds = 300
 }
+
+# v1.2.2: TLS-only access and no access for principals outside this deployment's task roles.
+data "aws_iam_policy_document" "artifacts_bucket" {
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    resources = [aws_s3_bucket.artifacts.arn, "${aws_s3_bucket.artifacts.arn}/*"]
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+
+  statement {
+    sid     = "DenyObjectAccessOutsideTaskRoles"
+    effect  = "Deny"
+    actions = ["s3:GetObject", "s3:PutObject"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    resources = ["${aws_s3_bucket.artifacts.arn}/*"]
+    condition {
+      test     = "StringNotEquals"
+      variable = "aws:PrincipalArn"
+      values   = [aws_iam_role.agent.arn, aws_iam_role.report_worker.arn]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "artifacts" {
+  bucket     = aws_s3_bucket.artifacts.id
+  policy     = data.aws_iam_policy_document.artifacts_bucket.json
+  depends_on = [aws_s3_bucket_public_access_block.artifacts]
+}

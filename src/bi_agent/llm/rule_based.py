@@ -200,8 +200,7 @@ class RuleBasedLLM:
         s = snapshot_schema
         base = (
             "SELECT r.state_code AS state_code, "
-            "CAST(SUM(f.net_revenue_usd) AS DOUBLE) / NULLIF(SUM(f.customer_count), 0) AS value, "
-            "MAX(f.customer_count) AS _population "
+            "CAST(SUM(f.net_revenue_usd) AS DOUBLE) / NULLIF(SUM(f.customer_count), 0) AS value "
             f"FROM {s}.fact_daily_card_revenue AS f JOIN {s}.dim_region AS r ON f.region_id = r.region_id "
             "WHERE f.business_date >= $start_date AND f.business_date < $end_date AND "
         )

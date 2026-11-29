@@ -106,6 +106,16 @@ def build_loan_rows(rng: random.Random) -> list[tuple]:
     return rows
 
 
+def build_case_rows(rng: random.Random) -> list[tuple]:
+    rows = []
+    for case_id, (region_id, product_id) in CASES.items():
+        for m in (7, 8, 9):
+            d = date(2026, m, 5 + rng.randint(0, 20))
+            loss = Decimal(rng.randint(2_000, 9_000)).quantize(CENT)
+            rows.append((case_id, d, region_id, product_id, 3, rng.randint(1, 3), loss, rng.randint(1, 3)))
+    return rows
+
+
 def build_fraud_rows(rng: random.Random) -> list[tuple]:
     rows = []
     for m in range(1, 10):
@@ -136,9 +146,15 @@ DDL = {
         "alert_date DATE, region_id INTEGER, product_id INTEGER, segment_id INTEGER, alert_count INTEGER, "
         "confirmed_loss_usd DECIMAL(18,2), customer_count INTEGER"
     ),
+    "fact_fraud_case_alerts": (
+        "case_id VARCHAR, alert_date DATE, region_id INTEGER, product_id INTEGER, segment_id INTEGER, "
+        "alert_count INTEGER, confirmed_loss_usd DECIMAL(18,2), customer_count INTEGER"
+    ),
 }
 DATE_COL = {"fact_daily_card_revenue": "business_date", "fact_loan_snapshot": "reporting_date",
-            "fact_fraud_alerts": "alert_date"}
+            "fact_fraud_alerts": "alert_date", "fact_fraud_case_alerts": "alert_date"}
+# Investigation cases: few customers each (individual-level data, visible only inside the case).
+CASES = {"CASE-1042": (1, 2), "CASE-2077": (2, 1), "CASE-3310": (5, 3)}  # case -> (region_id, product_id)
 
 
 def _bulk(con: duckdb.DuckDBPyConnection, table: str, rows: list[tuple]) -> None:
@@ -163,6 +179,7 @@ def seed(path: str | Path = ":memory:", seed_value: int = 7) -> duckdb.DuckDBPyC
     _bulk(con, "staging.fact_daily_card_revenue", build_card_rows(rng))
     _bulk(con, "staging.fact_loan_snapshot", build_loan_rows(rng))
     _bulk(con, "staging.fact_fraud_alerts", build_fraud_rows(rng))
+    _bulk(con, "staging.fact_fraud_case_alerts", build_case_rows(rng))
 
     con.execute(
         "CREATE OR REPLACE TABLE meta.snapshots (snapshot_id VARCHAR, watermark DATE, published BOOLEAN, "

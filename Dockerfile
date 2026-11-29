@@ -5,7 +5,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install ".[aws]" && useradd --create-home --uid 10001 app
+RUN pip install ".[aws,postgres]" && useradd --create-home --uid 10001 app
 
 COPY evaluation ./evaluation
 USER app

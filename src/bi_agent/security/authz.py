@@ -49,8 +49,11 @@ def authorize(principal: Principal, req: AnalyticalRequest) -> AuthzDecision:
         raise Unauthorized(f"your role is not authorized for {m.metric_id}")
 
     notes: list[str] = []
-    if req.case_id is not None and req.case_id not in principal.fraud_cases:
-        raise Unauthorized("case-scoped access requires an assigned, open investigation")
+    if m.requires_case:
+        if req.case_id is None or req.case_id not in principal.fraud_cases:
+            raise Unauthorized("case-scoped access requires an assigned, open investigation")
+    elif req.case_id is not None:
+        raise Unauthorized("case_id applies only to case-scoped investigation metrics")
 
     state_filter = req.filter_for("state_code")
     if principal.allowed_states is not None:

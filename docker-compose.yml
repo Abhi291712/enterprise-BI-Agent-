@@ -1,7 +1,11 @@
-# Three trust domains as separate containers (v1.2.1).
+# Three trust domains as separate containers (v1.2.1), plus the executor's shared state store (v1.2.2).
 #   idp       demo identity provider - holds the only signing key
-#   executor  SQL executor - the only container with the warehouse; NOT published to the host
+#   executor  SQL executor, TWO replicas - the only containers with the warehouse; NOT published
+#   postgres  shared transactional security store for the executor replicas (stands in for Aurora):
+#             privacy history + reservations, idempotency ledger, token use counters, budgets
 #   api       FastAPI + LangGraph agent - no signing key, no database, reaches data only via executor
+#
+# Development mode only (BI_AGENT_ENV is not "production"): the demo IdP refuses to start in production.
 #
 #   docker compose up --build
 #   curl -s -X POST localhost:8090/token -H 'Content-Type: application/json' -d '{"username":"cfo"}'
@@ -27,15 +31,31 @@ services:
       interval: 10s
       retries: 10
 
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bi_security
+      POSTGRES_PASSWORD: ${BI_AGENT_SECURITY_DB_PASSWORD:-demo-security-db-password}
+      POSTGRES_DB: bi_security
+    networks: [state]         # executor-only network: the API cannot reach it; no host port
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bi_security -d bi_security"]
+      interval: 5s
+      retries: 20
+
   executor:
     <<: *image
     command: ["uvicorn", "bi_agent.executor_service.main:app", "--host", "0.0.0.0", "--port", "8100"]
+    deploy:
+      replicas: 2             # two replicas share ONE security store: atomic decisions across them
     environment:
       BI_AGENT_IDP_URL: http://idp:8090
       BI_AGENT_EXECUTOR_SERVICE_SECRET: ${BI_AGENT_EXECUTOR_SERVICE_SECRET:-demo-executor-service-secret}
+      BI_AGENT_SECURITY_STORE: postgresql://bi_security:${BI_AGENT_SECURITY_DB_PASSWORD:-demo-security-db-password}@postgres:5432/bi_security
     depends_on:
       idp: {condition: service_healthy}
-    networks: [data]          # no host port: unreachable from outside the compose network
+      postgres: {condition: service_healthy}
+    networks: [data, state]   # no host port: unreachable from outside the compose network
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')"]
       interval: 10s
@@ -56,4 +76,6 @@ services:
 networks:
   edge: {}
   data:
+    internal: true
+  state:
     internal: true

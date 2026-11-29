@@ -40,10 +40,16 @@ def test_restricted_metric_needs_role(P):
 
 
 def test_case_scope_required_for_case_access(P):
-    fraud = req(domain="fraud", metric_id="fraud_loss", metric_version="v1", case_id="CASE-9999")
+    case = req(domain="fraud", metric_id="case_fraud_loss", metric_version="v1", case_id="CASE-9999")
     with pytest.raises(Unauthorized):
-        authorize(P["fraud"], fraud)
-    assert authorize(P["fraud"], fraud.model_copy(update={"case_id": "CASE-1042"})).allowed
+        authorize(P["fraud"], case)  # not assigned
+    with pytest.raises(Unauthorized):
+        authorize(P["fraud"], case.model_copy(update={"case_id": None}))  # case metric needs a case
+    assert authorize(P["fraud"], case.model_copy(update={"case_id": "CASE-1042"})).allowed
+    # v1.2.2: a case_id never exempts an aggregate (non-case) metric from disclosure rules
+    agg = req(domain="fraud", metric_id="fraud_loss", metric_version="v1", case_id="CASE-1042")
+    with pytest.raises(Unauthorized):
+        authorize(P["fraud"], agg)
 
 
 def test_executor_revalidates_sql(core, P):

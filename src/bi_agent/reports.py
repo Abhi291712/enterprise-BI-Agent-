@@ -38,6 +38,21 @@ class Report:
     approver: str | None = None
     decision_note: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Data scope of the contents (the requester's RLS scope when the results were produced).
+    scope_states: frozenset[str] | None = None
+    scope_products: frozenset[str] | None = None
+
+
+def _covers(mine: frozenset[str] | None, theirs: frozenset[str] | None) -> bool:
+    """None means unrestricted. A reader must be entitled to everything the report may contain."""
+    if mine is None:
+        return True
+    return theirs is not None and theirs <= mine
+
+
+def can_read(principal: Principal, rep: "Report") -> bool:
+    return _covers(principal.allowed_states, rep.scope_states) and \
+        _covers(principal.allowed_products, rep.scope_products)
 
 
 class ReportError(PermissionError):
@@ -66,7 +81,8 @@ class ReportService:
         doc = (f"<html><head><title>{html.escape(title)}</title></head><body><h1>{html.escape(title)}</h1>"
                "<p><strong>DRAFT - not approved for distribution.</strong></p>" + "".join(sections) + "</body></html>")
         rep = Report(f"rep_{uuid.uuid4().hex[:10]}", principal.principal_ref, principal.permission_version,
-                     list(result_ids), title, doc)
+                     list(result_ids), title, doc, scope_states=principal.allowed_states,
+                     scope_products=principal.allowed_products)
         self.reports[rep.report_id] = rep
         return rep
 
@@ -81,6 +97,8 @@ class ReportService:
             raise ReportError("the requester cannot approve their own report")
         if not approver.approver:
             raise ReportError("you are not an authorized report approver")
+        if not can_read(approver, rep):  # approving means reading: the approver must cover the data scope
+            raise ReportError("this report contains data outside your entitlements")
         rep.approver, rep.decision_note = approver.principal_ref, note
         rep.state = ReportState.APPROVED if approve else ReportState.REJECTED
         if approve:
@@ -92,8 +110,14 @@ class ReportService:
         rep = self.reports.get(report_id)
         if rep is None:
             raise KeyError(report_id)
-        if principal.principal_ref not in (rep.requester, rep.approver) and not principal.approver:
+        # v1.2.2: retrieval is authorized on every read against CURRENT entitlements. Approvers no
+        # longer read every report: only the requester, the deciding approver, or an approver
+        # reviewing a draft - and in all cases only if they are entitled to the report's data scope.
+        reviewer = principal.approver and rep.state == ReportState.DRAFT and principal.principal_ref != rep.requester
+        if principal.principal_ref not in (rep.requester, rep.approver) and not reviewer:
             raise ReportError("not your report")
+        if not can_read(principal, rep):
+            raise ReportError("this report contains data outside your entitlements")
         stale = principal.permission_version != rep.requester_permission_version
         if principal.principal_ref == rep.requester and stale:
             raise ReportError("your permissions changed; regenerate the report")

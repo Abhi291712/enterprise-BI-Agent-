@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -27,6 +28,7 @@ from bi_agent.semantic.registry import DIM_COLUMNS, FACT_COLUMNS
 from bi_agent.sqlsafety.validator import rewrite_to_rls_views, validate
 
 ROW_CAP = 5_000
+CASE_ID = re.compile(r"CASE-\d{1,10}")
 TIMEOUT_S = 25.0
 
 
@@ -49,13 +51,18 @@ class ExecutionLedger:
     entries: dict[str, QueryResult] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def get(self, key: str) -> QueryResult | None:
+    # In-process ledger (single process only). The executor service uses the shared
+    # transactional `StoreLedger` instead, so replays hold across replicas and restarts.
+    def begin(self, key: str) -> QueryResult | None:
         with self._lock:
             return self.entries.get(key)
 
-    def put(self, key: str, result: QueryResult) -> None:
+    def complete(self, key: str, result: QueryResult) -> None:
         with self._lock:
             self.entries[key] = result
+
+    def abort(self, key: str) -> None:
+        return None
 
 
 class QueryCancelled(RuntimeError):
@@ -109,7 +116,8 @@ class Executor:
         return rows[0][0] if rows else None
 
     # -- RLS -----------------------------------------------------------------------------
-    def _scoped_connection(self, principal: Principal, snapshot_id: str) -> duckdb.DuckDBPyConnection:
+    def _scoped_connection(self, principal: Principal, snapshot_id: str,
+                           case_id: str | None = None) -> duckdb.DuckDBPyConnection:
         cur = self.con.cursor()
         schema = snapshot_schema(snapshot_id)
         preds: list[str] = []
@@ -123,6 +131,13 @@ class Executor:
             preds.append(f"product_id IN ({', '.join(map(str, ids))})")
         where = (" WHERE " + " AND ".join(preds)) if preds else ""
         for t in FACT_COLUMNS:
+            if t == "fact_fraud_case_alerts":
+                # Case-level isolation in the data layer: only the ONE requested case, and only if assigned.
+                case_pred = (f"case_id = '{case_id}'" if case_id and case_id in principal.fraud_cases
+                             and CASE_ID.fullmatch(case_id) else "1 = 0")
+                cur.execute(f"CREATE TEMP VIEW rls_{t} AS SELECT * FROM {schema}.{t} WHERE "
+                            + " AND ".join(preds + [case_pred]))
+                continue
             cur.execute(f"CREATE TEMP VIEW rls_{t} AS SELECT * FROM {schema}.{t}{where}")
         for t in DIM_COLUMNS:
             dim_where = f" WHERE {state_pred}" if t == "dim_region" and state_pred else ""
@@ -131,7 +146,7 @@ class Executor:
 
     # -- execution -------------------------------------------------------------------------
     def run(self, principal: Principal, sql: str, params: dict, snapshot_id: str, logical_id: str,
-            run_id: str | None = None) -> QueryResult:
+            run_id: str | None = None, case_id: str | None = None, idempotent: bool = True) -> QueryResult:
         if not self.snapshot_exists(snapshot_id):
             raise ProposalRejected(f"snapshot {snapshot_id} is not published")
         schema = snapshot_schema(snapshot_id)
@@ -139,13 +154,24 @@ class Executor:
         if not check.ok:
             raise ProposalRejected("SQL failed validation: " + check.feedback())
 
-        key = idempotency_key(principal, sql, params, snapshot_id, logical_id)
-        cached = self.ledger.get(key)
+        key = idempotency_key(principal, sql, params, snapshot_id, f"{logical_id}|{case_id}")
+        cached = self.ledger.begin(key) if idempotent else None
         if cached is not None:
             return QueryResult(**{**cached.__dict__, "replayed": True})
+        try:
+            result = self._execute(principal, check, schema, sql, params, snapshot_id, run_id, case_id)
+        except BaseException:
+            if idempotent:
+                self.ledger.abort(key)
+            raise
+        if idempotent:
+            self.ledger.complete(key, result)
+        return result
+
+    def _execute(self, principal, check, schema, sql, params, snapshot_id, run_id, case_id) -> QueryResult:
 
         rewritten = rewrite_to_rls_views(check.tree, schema)
-        cur = self._scoped_connection(principal, snapshot_id)
+        cur = self._scoped_connection(principal, snapshot_id, case_id)
         if run_id:
             self._cancel[run_id] = cur
         timer = threading.Timer(TIMEOUT_S, cur.interrupt)
@@ -171,7 +197,6 @@ class Executor:
             sql_hash=hashlib.sha256(sql.encode()).hexdigest()[:16],
             elapsed_ms=int((time.perf_counter() - t0) * 1000), truncated=truncated,
         )
-        self.ledger.put(key, result)
         return result
 
     def cancel(self, run_id: str) -> bool:

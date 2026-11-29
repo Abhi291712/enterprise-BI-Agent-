@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from bi_agent.contracts import AnalyticalRequest, FilterOp, ProposalRejected
-from bi_agent.semantic.registry import DIMENSIONS, Metric, metric
+from bi_agent.semantic.registry import DIMENSIONS, POPULATION_COLUMN, Metric, metric
 
 GRANULARITY = {"day": "day", "month": "month", "quarter": "quarter", "year": "year"}
 
@@ -86,11 +86,9 @@ def compile_request(req: AnalyticalRequest) -> CompiledQuery:
     out_cols.append("value")
 
     disclosure = None
-    fact_cols = {"fact_daily_card_revenue": "customer_count", "fact_fraud_alerts": "customer_count",
-                 "fact_loan_snapshot": "loan_count"}
-    if m.fact_table in fact_cols:
+    if m.fact_table in POPULATION_COLUMN:
         disclosure = "_population"
-        select.append(f"MAX(f.{fact_cols[m.fact_table]}) AS _population")
+        select.append(f"MAX(f.{POPULATION_COLUMN[m.fact_table]}) AS _population")
 
     start, end = _range(req)
     params["start_date"] = start

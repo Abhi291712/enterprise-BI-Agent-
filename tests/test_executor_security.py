@@ -134,8 +134,18 @@ def test_token_reuse_is_bounded(stack):
     tok = exec_token(stack, "cfo", "run-X")
     core = stack.core
     with pytest.raises(Unauthenticated, match="use limit"):
-        for i in range(20):
-            core.execute_certified(tok, req(request_id=f"r{i}"), f"q{i}", "run-X")
+        for _ in range(20):
+            core.cancel(tok, "run-X")  # every run-bound call counts, not only queries
+
+
+def test_run_query_budget_independent_of_token_limit(stack):
+    from bi_agent.executor_service.core import RUN_QUERY_BUDGET, TooMany
+
+    core = stack.core
+    with pytest.raises(TooMany, match="run query budget"):
+        for i in range(RUN_QUERY_BUDGET + 1):
+            tok = exec_token(stack, "cfo", "run-B")  # fresh tokens: the budget is per run, not per token
+            core.execute_certified(tok, req(request_id=f"b{i}"), f"q{i}", "run-B")
 
 
 # 9 ---------------------------------------------------------------------------------------
@@ -182,11 +192,31 @@ def test_concurrent_differencing_attack_blocked(stack):
 
 # 11 --------------------------------------------------------------------------------------
 def test_fraud_case_outside_scope_rejected(stack, http):
-    fraud = req(domain="fraud", metric_id="fraud_loss", metric_version="v1", case_id="CASE-9999")
-    assert call(http, exec_token(stack, "fraud", "run1"), body(fraud, "run1")).status_code == 403
-    assert call(http, exec_token(stack, "cfo", "run2"), body(fraud, "run2")).status_code == 403
-    ok = fraud.model_copy(update={"case_id": "CASE-1042"})
-    assert call(http, exec_token(stack, "fraud", "run3"), body(ok, "run3")).status_code == 200
+    case = req(domain="fraud", metric_id="case_fraud_loss", metric_version="v1", case_id="CASE-2077",
+               start="2026-07-01", end_exclusive="2026-10-01")
+    assert call(http, exec_token(stack, "fraud", "run1"), body(case, "run1")).status_code == 403  # not assigned
+    assert call(http, exec_token(stack, "cfo", "run2"), body(case, "run2")).status_code == 403   # wrong role
+    # v1.2.2: case_id on the aggregate metric no longer bypasses disclosure control
+    agg = req(domain="fraud", metric_id="fraud_loss", metric_version="v1", case_id="CASE-1042")
+    assert call(http, exec_token(stack, "fraud", "run4"), body(agg, "run4")).status_code == 403
+    ok = case.model_copy(update={"case_id": "CASE-1042"})
+    r = call(http, exec_token(stack, "fraud", "run3"), body(ok, "run3"))
+    assert r.status_code == 200
+
+
+def test_case_data_isolated_in_data_layer(stack):
+    """The RLS view itself returns only the requested, assigned case - not just an authz check."""
+    from bi_agent.security.authz import DEMO_PRINCIPALS
+
+    db, p = stack.core.db, DEMO_PRINCIPALS["fraud"]
+    sql = (f"SELECT c.case_id AS case_id, SUM(c.confirmed_loss_usd) AS v FROM analytics_{S}.fact_fraud_case_alerts "
+           "AS c GROUP BY 1")
+    own = db.run(p, sql, {}, S, logical_id="iso1", case_id="CASE-1042", idempotent=False)
+    assert {r["case_id"] for r in own.rows} == {"CASE-1042"}
+    other = db.run(p, sql, {}, S, logical_id="iso2", case_id="CASE-2077", idempotent=False)  # unassigned
+    assert other.rows == []
+    none = db.run(p, sql, {}, S, logical_id="iso3", idempotent=False)  # no case context
+    assert none.rows == []
 
 
 # 12 --------------------------------------------------------------------------------------
