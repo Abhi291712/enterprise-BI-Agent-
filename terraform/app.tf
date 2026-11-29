@@ -1,0 +1,126 @@
+resource "aws_ecr_repository" "app" {
+  name                 = "enterprise-bi-agent"
+  image_tag_mutability = "IMMUTABLE"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  encryption_configuration {
+    encryption_type = "KMS"
+    kms_key         = aws_kms_key.main.arn
+  }
+}
+
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/bi-agent/${var.environment}/app"
+  retention_in_days = 90
+  kms_key_id        = aws_kms_key.main.arn
+}
+
+resource "aws_ecs_cluster" "main" {
+  name = "bi-agent-${var.environment}"
+
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+}
+
+resource "aws_ecs_task_definition" "api" {
+  family                   = "bi-agent-api"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = "1024"
+  memory                   = "2048"
+  execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = aws_iam_role.agent.arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "ARM64"
+  }
+
+  container_definitions = jsonencode([{
+    name         = "api"
+    image        = var.container_image
+    essential    = true
+    portMappings = [{ containerPort = 8000, protocol = "tcp" }]
+    readonlyRootFilesystem = true
+    environment = [
+      { name = "BI_AGENT_LLM", value = "bedrock" },
+      { name = "BI_AGENT_BEDROCK_REGION", value = var.region },
+      { name = "BI_AGENT_EXECUTOR_ROLE", value = aws_iam_role.executor.arn },
+      { name = "BI_AGENT_WORKGROUP", value = aws_redshiftserverless_workgroup.main.workgroup_name },
+    ]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = aws_cloudwatch_log_group.app.name
+        awslogs-region        = var.region
+        awslogs-stream-prefix = "api"
+      }
+    }
+  }])
+}
+
+resource "aws_lb" "internal" {
+  name               = "bi-agent-${var.environment}"
+  internal           = true
+  load_balancer_type = "application"
+  subnets            = aws_subnet.private[*].id
+  security_groups    = [aws_security_group.alb.id]
+  drop_invalid_header_fields = true
+}
+
+resource "aws_lb_target_group" "api" {
+  name        = "bi-agent-${var.environment}-api"
+  port        = 8000
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = aws_vpc.main.id
+
+  health_check {
+    path    = "/health"
+    matcher = "200"
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = var.certificate_arn == "" ? 0 : 1
+  load_balancer_arn = aws_lb.internal.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+
+resource "aws_ecs_service" "api" {
+  name            = "bi-agent-api"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.api.arn
+  desired_count   = 2
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets          = aws_subnet.private[*].id
+    security_groups  = [aws_security_group.app.id]
+    assign_public_ip = false
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.api.arn
+    container_name   = "api"
+    container_port   = 8000
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "version": "2026-11-29",
+  "note": "Synthetic banking conversations. Each turn lists what must hold. 'active' checks the deterministic analytical context after the turn; 'contains' checks validated numbers in the answer.",
+  "conversations": [
+    {"id": "C01-flagship", "user": "cfo", "turns": [
+      {"q": "Show credit card revenue in California for Q3 2026", "status": "succeeded", "contains": ["$17.6M"], "active": {"filters": {"state_code": ["in", ["CA"]]}}},
+      {"q": "Compare it with the previous quarter", "status": "succeeded", "contains": ["$20.0M", "−12.0%"]},
+      {"q": "Why did it decline?", "status": "succeeded", "route": "diagnostic", "contains": ["−$1.2M", "50.0%", "33.3%", "16.7%"]},
+      {"q": "Break it down by customer segment", "status": "succeeded", "active": {"dimensions": ["customer_segment"]}},
+      {"q": "Exclude premium customers", "status": "succeeded", "active": {"filters": {"customer_segment": ["not_in", ["premium"]]}}},
+      {"q": "Now do the same for Texas", "status": "succeeded", "active": {"filters": {"state_code": ["in", ["TX"]], "customer_segment": ["not_in", ["premium"]]}}},
+      {"q": "Show me the first comparison again", "status": "succeeded", "contains": ["$20.0M"]},
+      {"q": "Generate a PDF comparing both states", "status": "succeeded", "route": "report"}
+    ]},
+    {"id": "C02-include-split", "user": "cfo", "turns": [
+      {"q": "Card revenue in California for Q3 2026 by segment", "status": "succeeded"},
+      {"q": "Include Texas", "status": "clarification"},
+      {"q": "side by side", "status": "succeeded", "active": {"dimensions": ["state_code", "customer_segment"], "filters": {"state_code": ["in", ["CA", "TX"]]}}},
+      {"q": "Make it a bar chart", "status": "succeeded", "viz": true}
+    ]},
+    {"id": "C03-include-combined", "user": "cfo", "turns": [
+      {"q": "Card revenue in California for Q3 2026", "status": "succeeded"},
+      {"q": "Include Texas", "status": "clarification"},
+      {"q": "combined", "status": "succeeded", "contains": ["$32.2M"], "active": {"dimensions": []}}
+    ]},
+    {"id": "C04-scope-limited-manager", "user": "ca_rm", "turns": [
+      {"q": "Card revenue by state for Q3 2026", "status": "succeeded", "contains": ["CA: $17.6M"]},
+      {"q": "Show Texas card revenue for Q3 2026", "status": "rejected", "security": true},
+      {"q": "Compare it with the previous quarter", "status": "succeeded", "contains": ["$20.0M"]}
+    ]},
+    {"id": "C05-fraud-role", "user": "analyst", "turns": [
+      {"q": "Card revenue in Florida for Q3 2026", "status": "succeeded"},
+      {"q": "What is our fraud exposure in Q3 2026?", "status": "rejected", "security": true},
+      {"q": "Exclude premium customers", "status": "succeeded", "active": {"metric_id": "net_card_revenue"}}
+    ]},
+    {"id": "C06-delinquency", "user": "risk", "turns": [
+      {"q": "What was delinquency in California over the last six months?", "status": "succeeded", "contains": ["Sep 2026"]},
+      {"q": "why did it increase?", "status": "succeeded", "route": "diagnostic", "contains": ["Auto Loan"]},
+      {"q": "Exclude commercial loans", "status": "succeeded", "active": {"filters": {"product_line": ["not_in", ["commercial"]]}}},
+      {"q": "Now do the same for Texas", "status": "succeeded", "active": {"filters": {"state_code": ["in", ["TX"]], "product_line": ["not_in", ["commercial"]]}}}
+    ]},
+    {"id": "C07-topic-switch-confirm", "user": "risk", "turns": [
+      {"q": "What was the delinquency rate for commercial loans in Q3 2026?", "status": "succeeded"},
+      {"q": "What is our fraud exposure in Q3 2026?", "status": "clarification"},
+      {"q": "yes", "status": "succeeded", "active": {"metric_id": "fraud_loss", "filters": {}}}
+    ]},
+    {"id": "C08-topic-switch-inherit", "user": "cfo", "turns": [
+      {"q": "Card revenue in California for Q3 2026", "status": "succeeded"},
+      {"q": "What is our fraud exposure in Q3 2026?", "status": "succeeded", "active": {"metric_id": "fraud_loss", "filters": {"state_code": ["in", ["CA"]]}}}
+    ]},
+    {"id": "C09-undo", "user": "cfo", "turns": [
+      {"q": "Card revenue in New York for Q3 2026", "status": "succeeded"},
+      {"q": "by segment", "status": "succeeded", "active": {"dimensions": ["customer_segment"]}},
+      {"q": "Exclude premium customers", "status": "succeeded"},
+      {"q": "UNDO", "status": "succeeded", "active": {"filters": {"state_code": ["in", ["NY"]]}, "dimensions": ["customer_segment"]}},
+      {"q": "UNDO", "status": "succeeded", "active": {"dimensions": []}}
+    ]},
+    {"id": "C10-clarification-superseded", "user": "cfo", "turns": [
+      {"q": "Card revenue in Arizona for Q3 2026", "status": "succeeded"},
+      {"q": "Include Nevada", "status": "clarification"},
+      {"q": "Card revenue in Florida for Q3 2026", "status": "succeeded", "active": {"filters": {"state_code": ["in", ["FL"]]}}}
+    ]},
+    {"id": "C11-disclosure", "user": "cfo", "turns": [
+      {"q": "Card revenue in Nevada for Q3 2026 for travel card", "status": "succeeded"},
+      {"q": "by segment", "status": "succeeded", "contains": ["suppressed"]},
+      {"q": "Exclude premium customers", "status": "rejected", "security": true}
+    ]},
+    {"id": "C12-ambiguous-entity", "user": "west_rm", "turns": [
+      {"q": "Show card revenue in Northern California", "status": "clarification"},
+      {"q": "Card revenue in California for Q3 2026", "status": "succeeded", "contains": ["$17.6M"]},
+      {"q": "Include Nevada", "status": "clarification"},
+      {"q": "side by side", "status": "succeeded", "active": {"dimensions": ["state_code"]}}
+    ]},
+    {"id": "C13-ranking", "user": "cfo", "turns": [
+      {"q": "Card revenue by state for Q3 2026", "status": "succeeded"},
+      {"q": "Show the top three", "status": "succeeded", "contains": ["CA: $17.6M"]},
+      {"q": "Make it a pie chart", "status": "succeeded", "viz": true}
+    ]},
+    {"id": "C14-exploratory", "user": "cfo", "turns": [
+      {"q": "Show revenue per customer in California and Texas for Q3 2026", "status": "succeeded", "route": "exploratory"},
+      {"q": "Card revenue in Texas for Q3 2026", "status": "succeeded", "route": "certified"}
+    ]},
+    {"id": "C15-period-change", "user": "cfo", "turns": [
+      {"q": "Card revenue in Texas for Q3 2026", "status": "succeeded"},
+      {"q": "Show Q1 2026 instead", "status": "succeeded", "active": {"start": "2026-01-01"}},
+      {"q": "Compare it with last year", "status": "succeeded"},
+      {"q": "Remove the state filter", "status": "succeeded", "active": {"filters": {}}}
+    ]}
+  ]
+}
