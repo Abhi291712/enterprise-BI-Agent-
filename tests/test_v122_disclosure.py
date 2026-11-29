@@ -3,11 +3,11 @@
 from datetime import date
 
 import pytest
+from test_executor_security import exec_token, req
 
 from bi_agent.contracts import AnalyticalRequest, Filter, FilterOp
 from bi_agent.executor_service.core import Forbidden
 from bi_agent.privacy.disclosure import differencing_check
-from tests.test_executor_security import exec_token, req
 
 S = "v2026q3_1"
 A = f"analytics_{S}"
