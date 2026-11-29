@@ -78,31 +78,35 @@ class Executor:
         self.ledger = ExecutionLedger()
         self._cancel: dict[str, duckdb.DuckDBPyConnection] = {}
         self.region_ids = region_ids or {
-            code: rid for rid, code in con.execute(
-                "SELECT region_id, state_code FROM "
-                + f"{snapshot_schema(self.latest_snapshot())}.dim_region").fetchall()
+            code: rid for rid, code in self._q(
+                f"SELECT region_id, state_code FROM {snapshot_schema(self.latest_snapshot())}.dim_region")
         }
         self.product_ids = {
-            name: pid for pid, name in con.execute(
-                f"SELECT product_id, product_name FROM {snapshot_schema(self.latest_snapshot())}.dim_product"
-            ).fetchall()
+            name: pid for pid, name in self._q(
+                f"SELECT product_id, product_name FROM {snapshot_schema(self.latest_snapshot())}.dim_product")
         }
 
+    def _q(self, sql: str, params: list | None = None) -> list[tuple]:
+        """Metadata reads on a per-call cursor: a DuckDB connection refuses concurrent calls."""
+        cur = self.con.cursor()
+        try:
+            return cur.execute(sql, params or []).fetchall()
+        finally:
+            cur.close()
+
     def latest_snapshot(self) -> str:
-        row = self.con.execute(
-            "SELECT snapshot_id FROM meta.snapshots WHERE published AND reconciled ORDER BY watermark DESC LIMIT 1"
-        ).fetchone()
-        if not row:
+        rows = self._q(
+            "SELECT snapshot_id FROM meta.snapshots WHERE published AND reconciled ORDER BY watermark DESC LIMIT 1")
+        if not rows:
             raise RuntimeError("no published snapshot")
-        return row[0]
+        return rows[0][0]
 
     def snapshot_exists(self, snapshot_id: str) -> bool:
-        return bool(self.con.execute(
-            "SELECT 1 FROM meta.snapshots WHERE snapshot_id = ? AND published", [snapshot_id]).fetchone())
+        return bool(self._q("SELECT 1 FROM meta.snapshots WHERE snapshot_id = ? AND published", [snapshot_id]))
 
     def snapshot_watermark(self, snapshot_id: str):
-        row = self.con.execute("SELECT watermark FROM meta.snapshots WHERE snapshot_id = ?", [snapshot_id]).fetchone()
-        return row[0] if row else None
+        rows = self._q("SELECT watermark FROM meta.snapshots WHERE snapshot_id = ?", [snapshot_id])
+        return rows[0][0] if rows else None
 
     # -- RLS -----------------------------------------------------------------------------
     def _scoped_connection(self, principal: Principal, snapshot_id: str) -> duckdb.DuckDBPyConnection:

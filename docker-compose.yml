@@ -1,0 +1,59 @@
+# Three trust domains as separate containers (v1.2.1).
+#   idp       demo identity provider - holds the only signing key
+#   executor  SQL executor - the only container with the warehouse; NOT published to the host
+#   api       FastAPI + LangGraph agent - no signing key, no database, reaches data only via executor
+#
+#   docker compose up --build
+#   curl -s -X POST localhost:8090/token -H 'Content-Type: application/json' -d '{"username":"cfo"}'
+#   then call the API on localhost:${API_PORT:-8000} with "Authorization: Bearer <token>"
+#
+# The secrets below are DEMO values. In AWS they come from Secrets Manager and the
+# service-to-service hop is authenticated with SigV4/mTLS between separate ECS tasks.
+
+x-image: &image
+  build: .
+  image: enterprise-bi-agent:local
+
+services:
+  idp:
+    <<: *image
+    command: ["uvicorn", "bi_agent.identity.main:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      BI_AGENT_API_CLIENT_SECRET: ${BI_AGENT_API_CLIENT_SECRET:-demo-api-client-secret}
+    ports: ["8090:8090"]
+    networks: [edge, data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/public-key')"]
+      interval: 10s
+      retries: 10
+
+  executor:
+    <<: *image
+    command: ["uvicorn", "bi_agent.executor_service.main:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      BI_AGENT_IDP_URL: http://idp:8090
+      BI_AGENT_EXECUTOR_SERVICE_SECRET: ${BI_AGENT_EXECUTOR_SERVICE_SECRET:-demo-executor-service-secret}
+    depends_on:
+      idp: {condition: service_healthy}
+    networks: [data]          # no host port: unreachable from outside the compose network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health')"]
+      interval: 10s
+      retries: 10
+
+  api:
+    <<: *image
+    environment:
+      BI_AGENT_IDP_URL: http://idp:8090
+      BI_AGENT_EXECUTOR_URL: http://executor:8100
+      BI_AGENT_API_CLIENT_SECRET: ${BI_AGENT_API_CLIENT_SECRET:-demo-api-client-secret}
+      BI_AGENT_EXECUTOR_SERVICE_SECRET: ${BI_AGENT_EXECUTOR_SERVICE_SECRET:-demo-executor-service-secret}
+    depends_on:
+      executor: {condition: service_healthy}
+    ports: ["${API_PORT:-8000}:8000"]
+    networks: [edge, data]
+
+networks:
+  edge: {}
+  data:
+    internal: true

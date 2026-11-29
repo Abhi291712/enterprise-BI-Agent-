@@ -4,15 +4,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from bi_agent.api.app import create_app
+from bi_agent.identity.idp import DEMO_USERS
+
+TOKENS: dict[str, str] = {}
 
 
 @pytest.fixture()
-def client(agent):
-    return TestClient(create_app(agent, sync=True))
+def client(stack):
+    TOKENS.clear()
+    TOKENS.update({u: stack.idp.login(u) for u in DEMO_USERS})
+    return TestClient(create_app(stack, sync=True))
 
 
 def H(user, key=True):
-    h = {"X-User": user}
+    h = {"Authorization": f"Bearer {TOKENS[user]}"}
     if key:
         h["Idempotency-Key"] = uuid.uuid4().hex
     return h
@@ -42,7 +47,7 @@ def test_turn_lifecycle_and_run_result(client):
 
 def test_idempotency_key_required_and_replayed(client):
     conv = new_conv(client)
-    bad = client.post(f"/v1/conversations/{conv}/turns", headers={"X-User": "cfo"},
+    bad = client.post(f"/v1/conversations/{conv}/turns", headers=H("cfo", key=False),
                       json={"question": "Card revenue Q3 2026", "conversation_version": 0})
     assert bad.status_code == 400
     h = H("cfo")
@@ -74,7 +79,7 @@ def test_sse_replay_with_last_event_id(client):
     with client.stream("GET", f"/v1/runs/{run_id}/events", headers=H("cfo", False)) as s:
         body = "".join(s.iter_text())
     assert "event: turn.accepted" in body and "event: response.completed" in body
-    assert "event: query.validated" in body
+    assert "event: query.running" in body and "event: query.completed" in body
     with client.stream("GET", f"/v1/runs/{run_id}/events", headers={**H("cfo", False), "Last-Event-ID": "2"}) as s:
         tail = "".join(s.iter_text())
     assert "turn.accepted" not in tail and "response.completed" in tail
@@ -103,7 +108,7 @@ def test_undo_endpoint(client):
     assert res["status"] == "succeeded" and "premium" not in res["result"]["text"]
 
 
-def test_feedback_review_and_publish(client, agent):
+def test_feedback_review_and_publish(client, stack):
     conv = new_conv(client, "analyst")
     run = ask(client, conv, "Card revenue in California for Q3 2026", 0, user="analyst").json()
     turn_id = run["turn_id"]
@@ -122,7 +127,7 @@ def test_feedback_review_and_publish(client, agent):
     assert ok.status_code == 200 and ok.json()["state"] == "approved"
     pub = client.post(f"/v1/feedback/{fid}/publish", headers=H("risk", False))
     assert pub.status_code == 200 and pub.json()["state"] == "published"
-    assert any(d.kind == "example" for d in agent.retriever.docs)
+    assert any(d.kind == "example" for d in stack.agent.retriever.docs)
     # feedback can only target your own successful turns
     assert client.post("/v1/feedback", headers=H("cfo", False),
                        json={"turn_id": turn_id, "rating": 1}).status_code == 404
@@ -158,7 +163,8 @@ def test_report_requires_separate_approver(client):
     assert client.post("/v1/reports", headers=H("analyst", False), json={"result_ids": [rid]}).status_code == 403
 
 
-def test_delete_conversation_keeps_audit(client, agent):
+def test_delete_conversation_keeps_audit(client, stack):
+    agent = stack.agent
     conv = new_conv(client)
     ask(client, conv, "Card revenue in California for Q3 2026", 0)
     n = len(agent.audit.events)
@@ -167,5 +173,13 @@ def test_delete_conversation_keeps_audit(client, agent):
     assert len(agent.audit.events) == n + 1 and agent.audit.verify()
 
 
-def test_unknown_user_rejected(client):
-    assert client.post("/v1/conversations", headers={"X-User": "mallory"}).status_code == 401
+def test_missing_or_garbage_token_rejected(client):
+    assert client.post("/v1/conversations").status_code == 401
+    assert client.post("/v1/conversations", headers={"Authorization": "Bearer not-a-jwt"}).status_code == 401
+
+
+def test_demo_login_via_mounted_idp(client):
+    r = client.post("/idp/token", json={"username": "cfo"})
+    assert r.status_code == 200
+    tok = r.json()["access_token"]
+    assert client.post("/v1/conversations", headers={"Authorization": f"Bearer {tok}"}).status_code == 201

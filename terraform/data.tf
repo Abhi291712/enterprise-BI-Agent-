@@ -50,7 +50,7 @@ resource "aws_redshiftserverless_workgroup" "main" {
   publicly_accessible  = false
   enhanced_vpc_routing = true
   subnet_ids           = aws_subnet.private[*].id
-  security_group_ids   = [aws_security_group.data.id]
+  security_group_ids   = [aws_security_group.redshift.id]
 
   config_parameter {
     parameter_key   = "max_query_execution_time"
@@ -83,7 +83,7 @@ resource "aws_rds_cluster" "state" {
   storage_encrypted                   = true
   kms_key_id                          = aws_kms_key.main.arn
   db_subnet_group_name                = aws_db_subnet_group.main.name
-  vpc_security_group_ids              = [aws_security_group.data.id]
+  vpc_security_group_ids              = [aws_security_group.aurora.id]
   iam_database_authentication_enabled = true
   backup_retention_period             = 14
   deletion_protection                 = var.environment == "prod"

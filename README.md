@@ -1,12 +1,18 @@
-# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2)
+# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2.1)
 
 A governed natural-language analytics agent for a US regional bank. Business users ask questions in plain
 English across a multi-turn conversation; the agent turns them into **certified metric requests** (compiled
 deterministically) or **validated exploratory SQL**, runs them under the **user's own identity**, investigates
 measured changes, and returns evidence-linked answers, charts and approval-gated reports.
 
-The design is in [`docs/architecture.md`](docs/architecture.md) (master architecture v1.2, frozen).
-This repository implements it end to end against a local synthetic warehouse.
+The design is in [`docs/architecture.md`](docs/architecture.md) (master architecture v1.2, frozen) and
+[`docs/v1.2.1-executor-isolation.md`](docs/v1.2.1-executor-isolation.md) (security correction: the SQL executor
+as an independently enforced service). This repository implements it end to end against a local synthetic warehouse.
+
+**Shape:** a modular monolith (API, LangGraph agent, conversation, schema RAG, semantic compiler) with two
+selectively isolated components — the **SQL executor** (the only path to data; verifies the user's run-bound token,
+resolves entitlements itself, authorizes, compiles/validates, applies RLS and disclosure control atomically) and
+the **report worker** (no warehouse access) — plus an identity provider that is the only token signer.
 
 > **Status — read this first.** Runs locally with DuckDB standing in for Redshift Serverless and an offline,
 > deterministic stand-in for the model (`RuleBasedLLM`), so every control is exercised without AWS credentials.
@@ -21,6 +27,7 @@ This repository implements it end to end against a local synthetic warehouse.
 | Certified metrics compiled without model-written formulas; metric versions pinned | `semantic/` |
 | Positive-allowlist SQL gateway (SQLGlot AST): one SELECT, approved tables/columns/functions/joins, bound values, `SET_CONFIG` and catalogs blocked; repairable vs forbidden findings | `sqlsafety/validator.py` |
 | Access enforced in the data layer, not the prompt: per-principal row-level-security views; explicit out-of-scope asks refused | `executor.py`, `security/authz.py` |
+| Executor as a separate trust boundary: EdDSA tokens from the IdP, token exchange to a run-bound executor audience, entitlements from the executor's own directory, private service-to-service API | `identity/`, `executor_service/` |
 | Statistical disclosure control: minimum group size, complementary suppression, differencing checks across query history | `privacy/disclosure.py` |
 | Snapshot pinning by immutable versioned schemas (Redshift has no time travel) | `warehouse/seed.py`, `executor.py` |
 | Multi-turn conversation: combine-or-split clarification, topic-switch scope confirmation, undo that re-validates, historical references under current permissions, chart-only turns with no new SQL | `conversation/`, `orchestration/workflow.py` |
@@ -34,25 +41,29 @@ This repository implements it end to end against a local synthetic warehouse.
 ## Quick start
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-pytest -q                                   # 70+ tests: contracts, gateway, security, privacy, flows, API
+pytest -q                                   # 100 tests: contracts, gateway, security, executor boundary, API, IaC
 python -m bi_agent.demo                     # the v1.2 flagship conversation, end to end
 python -m bi_agent.evaluation.harness       # 15 golden banking conversations, release gates
-uvicorn bi_agent.api.main:app --reload      # API on :8000
 ```
 
-Try the API (the `X-User` header is a demo stand-in for the IdP token; users: `cfo`, `west_rm`, `ca_rm`,
-`analyst`, `risk`, `fraud`):
+### Run as separate services (isolation)
 
 ```bash
-CONV=$(curl -s -X POST localhost:8000/v1/conversations -H 'X-User: cfo' | python -c 'import sys,json;print(json.load(sys.stdin)["conversation_id"])')
-RUN=$(curl -s -X POST localhost:8000/v1/conversations/$CONV/turns -H 'X-User: cfo' -H "Idempotency-Key: $(uuidgen)" \
-  -H 'Content-Type: application/json' -d '{"question":"Why did California card revenue decline in Q3 2026?","conversation_version":0}' \
-  | python -c 'import sys,json;print(json.load(sys.stdin)["run_id"])')
-curl -N localhost:8000/v1/runs/$RUN/events -H 'X-User: cfo'
+docker compose up --build                   # idp :8090, api :8000, executor private (no host port)
+TOKEN=$(curl -s -X POST localhost:8090/token -H 'Content-Type: application/json' -d '{"username":"cfo"}' \
+        | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+curl -s -X POST localhost:8000/v1/conversations -H "Authorization: Bearer $TOKEN"
 ```
+
+### Single-process dev mode
+
+`uvicorn bi_agent.api.main:app --port 8000` runs all three in one process (the boundaries are still enforced in
+code, but one process is not isolation). In Swagger (`/docs`): call `POST /idp/token` with `{"username": "cfo"}`,
+click **Authorize**, paste the `access_token`, then use the API. Users: `cfo`, `west_rm`, `ca_rm`, `analyst`,
+`risk`, `fraud`.
 
 ## Example (synthetic data)
 
@@ -72,6 +83,9 @@ You: Include Texas
 
 ```
 src/bi_agent/
+  identity/               demo IdP (only signer), token verification, token exchange
+  executor_service/       SQL executor service: entitlements, authz, compile, gateway, RLS, disclosure, ledger
+  stack.py                wires local (one process) or distributed (HTTP) mode
   contracts.py            canonical request + typed context-change operations
   business_calendar.py    data-date-relative periods, holidays
   entities.py             governed synonyms -> canonical values; ambiguity detection
@@ -109,9 +123,11 @@ that a real model is accurate.
 
 ## Known limitations
 
-- DuckDB RLS views emulate Redshift RLS; Identity Center trusted identity propagation is designed (Terraform
-  roles, docs) but not wired to a live IdP.
+- DuckDB RLS views emulate Redshift RLS; a demo IdP and a shared service secret stand in for the enterprise IdP,
+  IAM Identity Center token exchange and SigV4/mTLS. Trusted identity propagation is modeled (run-bound executor
+  tokens, separate `executor_task` and `query` roles) but not wired to AWS.
 - The disclosure population uses max daily distinct customers as a conservative proxy; production needs
   privacy-aware distinct counts in the marts.
-- Stores are in-memory; Aurora schemas, the durable LangGraph checkpointer and SQS workers are the production path.
+- Stores (conversations, executor ledger, entitlements, audit) are in-memory; Aurora schemas, the durable LangGraph
+  checkpointer and the SQS report worker loop are the production path.
 - Reports render HTML; PDF export and QuickSight integration are not implemented.

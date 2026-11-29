@@ -47,3 +47,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t enterprise-bi-agent:ci .
+      - run: docker compose config --quiet

@@ -23,6 +23,7 @@ TERMINAL = {"response.completed", "workflow.failed", "workflow.cancelled", "clar
 class RunLog:
     run_id: str
     owner: str
+    permission_version: int = 0
     events: list[dict] = field(default_factory=list)
     status: str = "accepted"
     cancelled: bool = False

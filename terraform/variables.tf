@@ -48,3 +48,9 @@ variable "redshift_monthly_rpu_hours_limit" {
   type        = number
   default     = 2500
 }
+
+variable "idp_url" {
+  description = "Token issuer used for user tokens (enterprise IdP / IAM Identity Center trusted token issuer)"
+  type        = string
+  default     = "https://idp.bank.example"
+}

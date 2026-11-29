@@ -19,11 +19,11 @@ def req(**kw):
     return AnalyticalRequest(**d)
 
 
-def test_rls_limits_rows_even_when_sql_omits_the_filter(agent, P):
+def test_rls_limits_rows_even_when_sql_omits_the_filter(core, P):
     c = compile_request(req(dimensions=("state_code",)))
-    rows = agent.executor.run(P["west_rm"], c.sql, c.params, S, "t1").rows
+    rows = core.db.run(P["west_rm"], c.sql, c.params, S, "t1").rows
     assert {r["state_code"] for r in rows} == {"CA", "NV", "AZ"}
-    total_cfo = agent.executor.run(P["cfo"], c.sql, c.params, S, "t2").rows
+    total_cfo = core.db.run(P["cfo"], c.sql, c.params, S, "t2").rows
     assert len(total_cfo) == 6
 
 
@@ -46,15 +46,15 @@ def test_case_scope_required_for_case_access(P):
     assert authorize(P["fraud"], fraud.model_copy(update={"case_id": "CASE-1042"})).allowed
 
 
-def test_executor_revalidates_sql(agent, P):
+def test_executor_revalidates_sql(core, P):
     with pytest.raises(ProposalRejected):
-        agent.executor.run(P["cfo"], "SELECT set_config('x','y',false)", {}, S, "t")
+        core.db.run(P["cfo"], "SELECT set_config('x','y',false)", {}, S, "t")
 
 
-def test_idempotent_execution(agent, P):
+def test_idempotent_execution(core, P):
     c = compile_request(req())
-    a = agent.executor.run(P["cfo"], c.sql, c.params, S, "same-logical-id")
-    b = agent.executor.run(P["cfo"], c.sql, c.params, S, "same-logical-id")
+    a = core.db.run(P["cfo"], c.sql, c.params, S, "same-logical-id")
+    b = core.db.run(P["cfo"], c.sql, c.params, S, "same-logical-id")
     assert b.replayed and a.query_id == b.query_id
 
 

@@ -1,33 +1,37 @@
 import pytest
 
-from bi_agent.llm.rule_based import RuleBasedLLM
-from bi_agent.orchestration.workflow import Agent
-from bi_agent.security.authz import DEMO_PRINCIPALS
-from bi_agent.warehouse.seed import seed
+from bi_agent.stack import build_local
 
 
 @pytest.fixture()
-def agent():
-    return Agent(seed(), RuleBasedLLM())
+def stack():
+    return build_local()
 
 
 @pytest.fixture()
-def P():
-    return DEMO_PRINCIPALS
+def agent(stack):
+    return stack.agent
+
+
+@pytest.fixture()
+def core(stack):
+    return stack.core
 
 
 class Chat:
-    """Drive a conversation through the same entry points the API uses."""
+    """Drive a conversation through the same entry points the API uses (IdP login -> executor)."""
 
-    def __init__(self, agent, principal):
-        self.agent, self.p = agent, principal
-        self.c = agent.store.create(principal.principal_ref)
+    def __init__(self, stack, username):
+        self.agent = stack.agent
+        self.session = stack.session(username)
+        self.p = self.session.principal
+        self.c = self.agent.store.create(self.p.principal_ref)
         self.results = []
 
     def ask(self, q, kind="question", key=None):
         turn, conv, _ = self.agent.store.accept_turn(self.c.conversation_id, self.p.principal_ref, self.c.version, q,
                                                     key, kind=kind)
-        r = self.agent.run_turn(self.p, conv, turn)
+        r = self.agent.run_turn(self.session, conv, turn)
         self.results.append(r)
         return r
 
@@ -40,7 +44,13 @@ class Chat:
 
 
 @pytest.fixture()
-def chat(agent, P):
+def chat(stack):
     def make(user="cfo"):
-        return Chat(agent, P[user])
+        return Chat(stack, user)
     return make
+
+
+@pytest.fixture()
+def P():
+    from bi_agent.security.authz import DEMO_PRINCIPALS
+    return DEMO_PRINCIPALS

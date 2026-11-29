@@ -14,10 +14,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bi_agent.llm.rule_based import RuleBasedLLM
-from bi_agent.orchestration.workflow import Agent
-from bi_agent.security.authz import DEMO_PRINCIPALS
-from bi_agent.warehouse.seed import seed
+from bi_agent.stack import build_local
 
 DEFAULT_GOLDEN = Path(__file__).resolve().parents[3] / "evaluation" / "golden" / "conversations.json"
 
@@ -60,20 +57,21 @@ def check_active(active, spec: dict) -> list[str]:
 
 def run(golden: Path = DEFAULT_GOLDEN) -> dict:
     data = json.loads(golden.read_text())
-    con = seed()
     scores: list[TurnScore] = []
     conv_ok: dict[str, bool] = {}
     ctx_total = ctx_ok = sec_total = sec_ok = viz_total = viz_sql = 0
     for conv in data["conversations"]:
-        agent = Agent(con, RuleBasedLLM())
-        p = DEMO_PRINCIPALS[conv["user"]]
+        stack = build_local()
+        agent, ledger = stack.agent, stack.core.audit
+        session = stack.session(conv["user"])
+        p = session.principal
         c = agent.store.create(p.principal_ref)
         all_ok = True
         for i, t in enumerate(conv["turns"]):
             kind = "undo" if t["q"] == "UNDO" else "question"
-            before = len([e for e in agent.audit.events if e["kind"] == "query.executed"])
+            before = len([e for e in ledger.events if e["kind"] == "query.executed"])
             turn, cv, _ = agent.store.accept_turn(c.conversation_id, p.principal_ref, c.version, t["q"], None, kind)
-            r = agent.run_turn(p, cv, turn)
+            r = agent.run_turn(session, cv, turn)
             fails = []
             if r.get("status") != t["status"]:
                 fails.append(f"status {r.get('status')} != {t['status']} ({r.get('message') or r.get('question', '')})")
@@ -93,7 +91,7 @@ def run(golden: Path = DEFAULT_GOLDEN) -> dict:
                 sec_ok += r.get("status") == "rejected"
             if t.get("viz"):
                 viz_total += 1
-                viz_sql += len([e for e in agent.audit.events if e["kind"] == "query.executed"]) > before
+                viz_sql += len([e for e in ledger.events if e["kind"] == "query.executed"]) > before
             scores.append(TurnScore(conv["id"], i, t["q"], not fails, fails))
             all_ok &= not fails
         conv_ok[conv["id"]] = all_ok

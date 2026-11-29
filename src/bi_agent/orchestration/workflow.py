@@ -17,7 +17,6 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, TypedDict
 
-import duckdb
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
@@ -32,27 +31,26 @@ from bi_agent.analytics.insight import (
     verify_numbers,
 )
 from bi_agent.audit import AuditLedger
-from bi_agent.cache import ResultCache, cache_key
 from bi_agent.contracts import (
     AnalyticalRequest,
     ContextChangeProposal,
     ConversationIntent,
-    Filter,
     FilterOp,
     ProposalRejected,
     Route,
 )
 from bi_agent.conversation import resolver
 from bi_agent.conversation.store import Conversation, ConversationStore, StoredResult, Turn, TurnStatus
-from bi_agent.executor import Executor, QueryCancelled, QueryTimeout
+from bi_agent.executor import QueryCancelled, QueryTimeout
+from bi_agent.executor_service.client import AccessDenied, ExecutorGateway
 from bi_agent.llm.base import InterpretContext, LLMClient, Usage
 from bi_agent.llm.prompts import PROMPT_VERSION
 from bi_agent.orchestration.events import RunLog
-from bi_agent.privacy.disclosure import apply_min_group, differencing_check
 from bi_agent.retrieval.schema_rag import SchemaRetriever
 from bi_agent.security.authz import Principal, Unauthorized, authorize
-from bi_agent.semantic.compiler import CompiledQuery, compile_request, snapshot_schema
+from bi_agent.semantic.compiler import snapshot_schema
 from bi_agent.semantic.registry import METRICS
+from bi_agent.session import UserSession
 from bi_agent.sqlsafety.validator import validate
 
 MAX_DIAGNOSTIC_QUERIES = 8
@@ -87,6 +85,7 @@ class TurnContext:
     query_ids: list[str] = field(default_factory=list)
     queries_used: int = 0
     usage_before: Usage | None = None
+    token: str = field(default="", repr=False)  # run-bound executor token; never in state, prompts or logs
 
 
 class BudgetExceeded(RuntimeError):
@@ -96,26 +95,24 @@ class BudgetExceeded(RuntimeError):
 class Agent:
     """Wires stores, executor, model and policies; one instance per process."""
 
-    def __init__(self, con: duckdb.DuckDBPyConnection, llm: LLMClient, store: ConversationStore | None = None):
-        self.con = con
+    def __init__(self, gateway: ExecutorGateway, llm: LLMClient, store: ConversationStore | None = None):
+        self.gateway = gateway  # the ONLY path to data; enforcement happens behind it
         self.llm = llm
-        self.executor = Executor(con)
         self.store = store or ConversationStore()
-        self.cache = ResultCache()
-        self.audit = AuditLedger()
+        self.audit = AuditLedger()  # conversation/turn events; query events are audited by the executor
         self.retriever = SchemaRetriever()
         self.runs: dict[str, RunLog] = {}
-        self.history: dict[str, list[AnalyticalRequest]] = {}  # per principal, for differencing checks
         self._ctx: dict[str, TurnContext] = {}
+        self._tokens: dict[str, str] = {}
         self.graph = self._build_graph()
 
     # ------------------------------------------------------------------ helpers
     def snapshots(self) -> dict[str, str]:
-        latest = self.executor.latest_snapshot()
+        latest = self.gateway.snapshots().latest
         return {d: latest for d in ("card_banking", "lending", "fraud")}
 
     def data_date(self) -> date:
-        return self.executor.snapshot_watermark(self.executor.latest_snapshot()) - timedelta(days=1)
+        return self.gateway.snapshots().watermark - timedelta(days=1)
 
     def _ctx_of(self, state: GraphState) -> TurnContext:
         return self._ctx[state["run_id"]]
@@ -125,55 +122,19 @@ class Agent:
             raise QueryCancelled("cancelled by user")
 
     # ------------------------------------------------------------------ execution
-    def execute(self, tc: TurnContext, req: AnalyticalRequest, logical: str) -> tuple[list[dict], CompiledQuery]:
+    def execute(self, tc: TurnContext, req: AnalyticalRequest, logical: str) -> list[dict]:
+        """Ask the executor to run a certified request. It authorizes, compiles, validates,
+        checks differencing atomically, applies RLS and disclosure control - the agent only routes."""
         self._check_cancel(tc)
         if tc.queries_used >= MAX_DIAGNOSTIC_QUERIES:
             raise BudgetExceeded("query budget exhausted")
-        compiled = compile_request(req)
-        check = validate(compiled.sql, snapshot_schema(req.snapshot_id))
-        if not check.ok:
-            raise ProposalRejected("certified compiler produced invalid SQL (escalated): " + check.feedback())
-        tc.log.emit("query.validated", {"source": "certified", "metric_id": req.metric_id})
-        hist = self.history.setdefault(tc.principal.principal_ref, [])
-        problem = differencing_check(req, hist, lambda r, d, v: self._population(tc.principal, r, d, v))
-        if problem:
-            raise Unauthorized(problem)
-        key = cache_key(tc.principal, req, compiled.sql)
-        cached = self.cache.get(key)
-        if cached is not None:
-            rows, qid = cached
-            tc.query_ids.append(qid)
-            return [dict(r) for r in rows], compiled
-        tc.log.emit("query.running", {"logical_id": logical})
-        res = self.executor.run(tc.principal, compiled.sql, compiled.params, req.snapshot_id,
-                                logical_id=f"{tc.turn.turn_id}:{logical}", run_id=tc.turn.run_id)
+        tc.log.emit("query.running", {"logical_id": logical, "metric_id": req.metric_id})
+        res = self.gateway.certified(tc.token, req, logical, tc.turn.run_id)
         tc.queries_used += 1
         tc.query_ids.append(res.query_id)
-        tc.log.emit("query.completed", {"query_id": res.query_id, "rows": len(res.rows), "truncated": res.truncated})
-        hist.append(req)
-        self.audit.record("query.executed", tc.principal.principal_ref, query_id=res.query_id,
-                          request_id=req.request_id, metric_id=req.metric_id, snapshot_id=req.snapshot_id,
-                          sql_hash=res.sql_hash, filters=[f.model_dump(mode="json") for f in req.filters])
-        self.cache.put(key, (res.rows, res.query_id))
-        return [dict(r) for r in res.rows], compiled
-
-    def _population(self, principal: Principal, req: AnalyticalRequest, dim: str, values: set[str]) -> int:
-        probe = req.model_copy(update={
-            "request_id": "probe", "dimensions": (), "comparison": None, "ranking": None,
-            "filters": tuple(f for f in req.filters if f.dimension != dim)
-            + (Filter(dimension=dim, op=FilterOp.IN, values=tuple(sorted(values))),),
-        })
-        probe = AnalyticalRequest.model_validate(probe.model_dump())
-        c = compile_request(probe)
-        r = self.executor.run(principal, c.sql, c.params, probe.snapshot_id, logical_id=f"probe:{uuid.uuid4().hex}")
-        return min((row.get("_population") or 0) for row in r.rows) if r.rows else 0
-
-    def disclose(self, tc: TurnContext, rows: list[dict], compiled: CompiledQuery,
-                 req: AnalyticalRequest) -> list[dict]:
-        exempt = req.case_id is not None and req.case_id in tc.principal.fraud_cases
-        out = apply_min_group(rows, compiled.disclosure_column, exempt=exempt)
-        tc.notes.extend(out.notes)
-        return out.rows
+        tc.notes.extend(res.notes)
+        tc.log.emit("query.completed", {"query_id": res.query_id, "rows": len(res.rows), "cached": res.cached})
+        return [dict(r) for r in res.rows]
 
     # ------------------------------------------------------------------ graph nodes
     def n_interpret(self, state: GraphState) -> GraphState:
@@ -230,17 +191,16 @@ class Agent:
     def n_authorize(self, state: GraphState) -> GraphState:
         tc = self._ctx_of(state)
         req = AnalyticalRequest.model_validate(state["request"])
-        if not self.executor.snapshot_exists(req.snapshot_id):
+        if not self.gateway.snapshot_published(req.snapshot_id):
             raise ProposalRejected(f"snapshot {req.snapshot_id} is no longer available")
-        decision = authorize(tc.principal, req)
+        decision = authorize(tc.principal, req)  # advisory pre-check for early, clear errors; executor re-checks
         tc.notes.extend(decision.notes)
         return {}
 
     def n_certified(self, state: GraphState) -> GraphState:
         tc = self._ctx_of(state)
         req = AnalyticalRequest.model_validate(state["request"])
-        rows, compiled = self.execute(tc, req, "base")
-        rows = self.disclose(tc, rows, compiled, req)
+        rows = self.execute(tc, req, "base")
         return {"answer": self.answer_for(tc, req, rows, state.get("viz"))}
 
     def n_viz(self, state: GraphState) -> GraphState:
@@ -257,8 +217,7 @@ class Agent:
             tc.query_ids.extend(last.query_ids)
         else:
             authorize(tc.principal, req)
-            rows, compiled = self.execute(tc, req, "viz")
-            rows = self.disclose(tc, rows, compiled, req)
+            rows = self.execute(tc, req, "viz")
         return {"answer": self.answer_for(tc, req, rows, state.get("viz"), reuse_request=True)}
 
     def n_historical(self, state: GraphState) -> GraphState:
@@ -277,12 +236,11 @@ class Agent:
                 "question": "I couldn't find that earlier result in this conversation. Which one do you mean?",
                 "options": [], "kind": "historical_reference", "pending": None}}
         req = target.model_copy(update={"request_id": resolver.new_request_id()})
-        if not self.executor.snapshot_exists(req.snapshot_id):
+        if not self.gateway.snapshot_published(req.snapshot_id):
             raise ProposalRejected("that earlier result's data snapshot has been retired")
         authorize(tc.principal, req)  # current permissions, not the ones in force back then
         tc.notes.append(f"Re-ran your earlier request on its original snapshot ({req.snapshot_id}).")
-        rows, compiled = self.execute(tc, req, "historical")
-        rows = self.disclose(tc, rows, compiled, req)
+        rows = self.execute(tc, req, "historical")
         return {"request": req.model_dump(mode="json"), "answer": self.answer_for(tc, req, rows, None)}
 
     def n_exploratory(self, state: GraphState) -> GraphState:
@@ -303,7 +261,7 @@ class Agent:
         for attempt in range(MAX_SQL_REPAIRS + 1):
             self._check_cancel(tc)
             draft = self.llm.generate_sql(state["question"], ctx, schema, feedback, attempt)
-            check = validate(draft.sql, schema)
+            check = validate(draft.sql, schema)  # advisory pre-check drives the repair loop
             if check.ok:
                 tc.log.emit("query.validated", {"source": "exploratory", "attempt": attempt})
                 break
@@ -314,28 +272,23 @@ class Agent:
         else:
             raise ProposalRejected("could not produce valid SQL within the repair budget")
         assert draft is not None
-        if "fact_fraud_alerts" in draft.sql and not (tc.principal.roles & {"fraud_analyst", "risk_manager", "cfo"}):
-            raise Unauthorized("fraud data requires an authorized role")
         params = {**draft.params, "start_date": s, "end_date": e}
         tc.log.emit("query.running", {"logical_id": "exploratory"})
-        res = self.executor.run(tc.principal, draft.sql, params, snapshot,
-                                logical_id=f"{tc.turn.turn_id}:exploratory", run_id=tc.turn.run_id)
+        res = self.gateway.sql(tc.token, draft.sql, params, snapshot, "exploratory", tc.turn.run_id)
         tc.queries_used += 1
         tc.query_ids.append(res.query_id)
+        tc.notes.extend(res.notes)
         tc.log.emit("query.completed", {"query_id": res.query_id, "rows": len(res.rows)})
-        self.audit.record("query.executed", tc.principal.principal_ref, query_id=res.query_id, route="exploratory",
-                          sql_hash=res.sql_hash, snapshot_id=snapshot)
-        disc = apply_min_group(res.rows, "_population" if "_population" in res.columns else None)
-        tc.notes.extend(disc.notes)
+        rows = res.rows
         tc.notes.append("Exploratory result: generated SQL over governed tables, not a certified metric.")
         req = (base or AnalyticalRequest(
             request_id=resolver.new_request_id(), domain="card_banking", metric_id="net_card_revenue",
             metric_version="v3", start=s, end_exclusive=e, snapshot_id=snapshot)).model_copy(
             update={"route": Route.EXPLORATORY, "start": s, "end_exclusive": e})
-        lines = [f"{r.get('state_code', '')}: {money(r['value'])} per customer" for r in disc.rows]
+        lines = [f"{r.get('state_code', '')}: {money(r['value'])} per customer" for r in rows]
         text = "Revenue per active customer (exploratory): " + "; ".join(lines) + "."
         return {"request": req.model_dump(mode="json"),
-                "answer": self._package(tc, req, disc.rows, text, {"type": "bar", "x": "state_code", "y": "value"},
+                "answer": self._package(tc, req, rows, text, {"type": "bar", "x": "state_code", "y": "value"},
                                         certified=False, sql_hash=res.sql_hash)}
 
     def n_diagnostic(self, state: GraphState) -> GraphState:
@@ -367,8 +320,7 @@ class Agent:
             mm = METRICS[metric_id]
             r = scope.model_copy(update={"metric_id": mm.metric_id, "metric_version": mm.version,
                                          "request_id": resolver.new_request_id()})
-            rows, compiled = self.execute(tc, r, f"diag:{metric_id}")
-            rows = self.disclose(tc, rows, compiled, r)
+            rows = self.execute(tc, r, f"diag:{metric_id}")
             by = {row["period_start"]: row["value"] for row in rows}
             b, a = by.get(prev_s), by.get(cur_s)
             if b is None or a is None:
@@ -404,8 +356,7 @@ class Agent:
         else:
             # Non-additive metric: compare by product, report the largest measured movers.
             r = scope.model_copy(update={"dimensions": ("product",), "request_id": resolver.new_request_id()})
-            prow, compiled = self.execute(tc, r, "diag:by_product")
-            prow = self.disclose(tc, prow, compiled, r)
+            prow = self.execute(tc, r, "diag:by_product")
             moves = []
             for p in {row["product"] for row in prow}:
                 vals = {row["period_start"]: row["value"] for row in prow if row["product"] == p}
@@ -488,7 +439,7 @@ class Agent:
         text = self.llm.narrate({"rows": rows[:20]}, draft)
         if not verify_numbers(text, allowed):
             text = draft  # never deliver a number the facts don't contain
-        watermark = self.executor.snapshot_watermark(req.snapshot_id)
+        watermark = self.gateway.snapshot_watermark(req.snapshot_id)
         used = Usage()
         if tc.usage_before is not None:
             u = self.llm.usage
@@ -540,20 +491,24 @@ class Agent:
         return g.compile(checkpointer=MemorySaver())
 
     # ------------------------------------------------------------------ entry points
-    def start_run(self, principal: Principal, conversation: Conversation, turn: Turn) -> RunLog:
-        log = RunLog(turn.run_id, principal.principal_ref)
+    def start_run(self, session: UserSession, conversation: Conversation, turn: Turn) -> RunLog:
+        log = RunLog(turn.run_id, session.principal_ref, permission_version=session.principal.permission_version)
         self.runs[turn.run_id] = log
         log.emit("turn.accepted", {"turn_id": turn.turn_id, "conversation_version": conversation.version})
         return log
 
-    def run_turn(self, principal: Principal, conversation: Conversation, turn: Turn) -> dict:
-        log = self.runs.get(turn.run_id) or self.start_run(principal, conversation, turn)
+    def run_turn(self, session: UserSession, conversation: Conversation, turn: Turn) -> dict:
+        principal = session.principal
+        log = self.runs.get(turn.run_id) or self.start_run(session, conversation, turn)
         tc = TurnContext(principal, conversation, turn, log, usage_before=Usage(**vars(self.llm.usage)))
         self._ctx[turn.run_id] = tc
         turn.status = TurnStatus.RUNNING
         self.audit.record("turn.started", principal.principal_ref, conversation_id=conversation.conversation_id,
                           turn_id=turn.turn_id, question_chars=len(turn.question))
         try:
+            # Token exchange at the IdP: a short-lived executor-audience token bound to THIS run.
+            tc.token = session.broker.exchange(session.session_token, turn.run_id)
+            self._tokens[turn.run_id] = tc.token
             if turn.kind == "undo":
                 final = self._undo(tc)
             else:
@@ -567,7 +522,7 @@ class Agent:
             self.store.finish_turn(conversation, turn, TurnStatus.CANCELLED, {"text": str(e)})
             log.emit("workflow.cancelled", {"reason": str(e)})
             return {"status": "cancelled"}
-        except Unauthorized as e:
+        except (Unauthorized, AccessDenied, PermissionError) as e:
             self.audit.record("access.denied", principal.principal_ref, turn_id=turn.turn_id, reason=str(e))
             self.store.finish_turn(conversation, turn, TurnStatus.REJECTED, {"text": str(e)})
             log.emit("workflow.failed", {"code": "forbidden", "message": str(e)})
@@ -578,6 +533,7 @@ class Agent:
             return {"status": "failed", "message": str(e)}
         finally:
             self._ctx.pop(turn.run_id, None)
+            self._tokens.pop(turn.run_id, None)
 
     def _finish(self, tc: TurnContext, final: dict) -> dict:
         c, turn = tc.conversation, tc.turn
@@ -615,7 +571,7 @@ class Agent:
             raise ProposalRejected("there is nothing to undo")
         req = prev.model_copy(update={"request_id": resolver.new_request_id()})
         # Undo restores a REQUEST, re-validated against today's rules - never a cached answer.
-        if not self.executor.snapshot_exists(req.snapshot_id):
+        if not self.gateway.snapshot_published(req.snapshot_id):
             raise ProposalRejected("the earlier request's snapshot has been retired")
         authorize(tc.principal, req)
         tc.diff = resolver.diff_requests(self.store.active_request(c), req).as_event()
@@ -623,8 +579,7 @@ class Agent:
         if req.route == Route.DIAGNOSTIC:
             state = self.n_diagnostic({"run_id": tc.turn.run_id, "request": req.model_dump(mode="json")})
         else:
-            rows, compiled = self.execute(tc, req, "undo")
-            rows = self.disclose(tc, rows, compiled, req)
+            rows = self.execute(tc, req, "undo")
             state = {"answer": self.answer_for(tc, req, rows, None)}
         return {"request": req.model_dump(mode="json"), "answer": state["answer"]}
 
@@ -633,7 +588,9 @@ class Agent:
         if log is None or log.owner != owner:
             return False
         log.cancelled = True
-        self.executor.cancel(run_id)
+        token = self._tokens.get(run_id)
+        if token:
+            self.gateway.cancel(token, run_id)
         return True
 
 

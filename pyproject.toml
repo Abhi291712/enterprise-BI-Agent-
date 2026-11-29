@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "enterprise-bi-agent"
-version = "1.2.0"
+version = "1.2.1"
 description = "Governed natural-language BI and Text-to-SQL agent for regional banking (AWS reference architecture v1.2)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,11 +16,13 @@ dependencies = [
   "sqlglot>=25.0",
   "duckdb>=1.0",
   "langgraph>=0.2",
+  "pyjwt[crypto]>=2.8",
+  "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
 aws = ["boto3>=1.34"]
-dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.4"]
+dev = ["pytest>=8", "ruff>=0.4", "python-hcl2>=4.3", "pyyaml>=6"]
 
 [project.scripts]
 bi-agent-seed = "bi_agent.warehouse.seed:main"

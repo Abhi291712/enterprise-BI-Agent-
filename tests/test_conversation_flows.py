@@ -67,13 +67,13 @@ def test_failed_turn_does_not_become_context(chat):
     assert c.active == before
 
 
-def test_viz_only_reuses_result_without_sql(chat, agent):
+def test_viz_only_reuses_result_without_sql(chat, core):
     c = chat()
     c.ask("Card revenue in California for Q3 2026 by segment")
-    executed = len([e for e in agent.audit.events if e["kind"] == "query.executed"])
+    executed = len([e for e in core.audit.events if e["kind"] == "query.executed"])
     r = c.ask("Make it a pie chart")
     assert r["chart"]["type"] == "pie"
-    assert len([e for e in agent.audit.events if e["kind"] == "query.executed"]) == executed
+    assert len([e for e in core.audit.events if e["kind"] == "query.executed"]) == executed
 
 
 def test_invalid_pie_falls_back(chat):
@@ -107,7 +107,7 @@ def test_topic_switch_needs_confirmation_when_scope_widens(chat):
 
 
 def test_version_conflict_and_idempotency(agent, P):
-    p = P["cfo"]
+    p = P["cfo"]  # store-level test: ownership key only
     conv = agent.store.create(p.principal_ref)
     t1, _, replay = agent.store.accept_turn(conv.conversation_id, p.principal_ref, 0, "Card revenue Q3 2026", "k1")
     assert not replay
@@ -117,7 +117,7 @@ def test_version_conflict_and_idempotency(agent, P):
     assert replay and again.turn_id == t1.turn_id
 
 
-def test_historical_reference_uses_current_permissions(chat, agent, P):
+def test_historical_reference_uses_current_permissions(chat):
     c = chat("west_rm")
     c.ask("Card revenue by state for Q3 2026")
     c.ask("Compare it with the previous quarter")

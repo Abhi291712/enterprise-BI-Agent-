@@ -11,7 +11,7 @@ tests; AWS-specific production pieces are noted separately.
 | C | Multi-turn conversation and memory | `conversation/` — typed proposals, deterministic merge, clarification, topic switch, undo, versioned turns, idempotency | Aurora tables, summaries, long conversations |
 | D | MetricFlow and semantic layer | `semantic/registry.py`, `semantic/compiler.py` — certified metrics, version pinning, semi-additive ratios | Self-hosted MetricFlow adapter over the dbt project |
 | E | Text-to-SQL generation, validation, repair | `sqlsafety/validator.py`, exploratory node — positive allowlist, ≤2 repairs, forbidden vs repairable | Bedrock prompts tuned on the golden set, Redshift dialect tests |
-| F | Security, identity, statistical privacy | `security/authz.py`, RLS views in `executor.py`, `privacy/disclosure.py`, `audit.py` | IAM Identity Center TIP, Redshift RLS/masking policies, Guardrails |
+| F | Security, identity, statistical privacy | `identity/`, `executor_service/` (token checks, entitlements, authz, atomic differencing), RLS views in `executor.py`, `privacy/disclosure.py`, `audit.py` | IAM Identity Center TIP, Redshift RLS/masking policies, SigV4/mTLS, Guardrails |
 | G | LangGraph orchestration and reliability | `orchestration/workflow.py`, `orchestration/events.py`, `executor.py` ledger | Durable Postgres checkpointer, SQS workers, circuit breakers |
 | H | Analytics, visualization, reporting | `analytics/insight.py`, `reports.py` — Decimal decomposition, chart rules, number verification, two-person approval | PDF rendering, QuickSight integration |
 | I | Evaluation, feedback, LLMOps | `evaluation/harness.py`, `evaluation/golden/`, `feedback/loop.py` | 1,600-case set, Bedrock model comparison, prompt registry |

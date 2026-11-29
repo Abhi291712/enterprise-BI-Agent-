@@ -14,6 +14,10 @@ output "aurora_endpoint" {
   value = aws_rds_cluster.state.endpoint
 }
 
-output "executor_role_arn" {
-  value = aws_iam_role.executor.arn
+output "executor_task_role_arn" {
+  value = aws_iam_role.executor_task.arn
+}
+
+output "query_role_arn" {
+  value = aws_iam_role.query.arn
 }

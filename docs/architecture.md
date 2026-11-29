@@ -432,6 +432,14 @@ Every endpoint verifies ownership and current permissions; run IDs alone grant n
 - Corrections are published only after review by an analyst other than the submitter, a passing SQL gateway check, removal of literal customer values, and a passing regression gate.
 - Published examples are versioned and can be rolled back. This also defends the metadata RAG against poisoning through feedback.
 
+## v1.2.1 amendment — executor isolation
+
+The executor is deployed and enforced as its own service: it verifies the user's run-bound token from the IdP,
+resolves entitlements itself, authorizes, compiles or re-validates SQL, applies RLS and disclosure control
+(atomically per principal), and keeps its own ledger and audit. The agent role cannot assume the executor or
+query roles, and the report worker has no warehouse access. Details, tests and the implemented-vs-designed
+comparison: `docs/v1.2.1-executor-isolation.md`.
+
 ## Technical appendices (planned)
 
 | Appendix | Deep-dive |

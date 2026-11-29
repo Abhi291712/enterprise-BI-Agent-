@@ -26,7 +26,7 @@ resource "aws_security_group" "alb" {
 
 resource "aws_security_group" "app" {
   name        = "bi-agent-app"
-  description = "FastAPI and workers"
+  description = "API + agent tasks: Bedrock, Aurora state, executor; no warehouse access"
   vpc_id      = aws_vpc.main.id
 
   ingress {
@@ -39,6 +39,13 @@ resource "aws_security_group" "app" {
   egress {
     from_port   = 443
     to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  egress {
+    from_port   = 8100
+    to_port     = 8100
     protocol    = "tcp"
     cidr_blocks = [var.vpc_cidr]
   }
@@ -58,17 +65,82 @@ resource "aws_security_group" "app" {
   }
 }
 
-resource "aws_security_group" "data" {
-  name        = "bi-agent-data"
-  description = "Aurora and Redshift; app tier only"
+resource "aws_security_group" "executor" {
+  name        = "bi-agent-executor"
+  description = "SQL executor: reachable only from the API tasks, the only path to Redshift"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    from_port       = 8100
+    to_port         = 8100
+    protocol        = "tcp"
+    security_groups = [aws_security_group.app.id]
+  }
+
+  egress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  egress {
+    from_port   = 5432
+    to_port     = 5439
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+}
+
+resource "aws_security_group" "worker" {
+  name        = "bi-agent-report-worker"
+  description = "Report renderer: SQS, S3 and KMS only"
+  vpc_id      = aws_vpc.main.id
+
+  egress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  egress {
+    from_port       = 443
+    to_port         = 443
+    protocol        = "tcp"
+    prefix_list_ids = [aws_vpc_endpoint.s3.prefix_list_id]
+  }
+}
+
+resource "aws_security_group" "redshift" {
+  name        = "bi-agent-redshift"
+  description = "Warehouse: executor tasks only"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    from_port       = 5439
+    to_port         = 5439
+    protocol        = "tcp"
+    security_groups = [aws_security_group.executor.id]
+  }
+}
+
+resource "aws_security_group" "aurora" {
+  name        = "bi-agent-aurora"
+  description = "State store: API (conversations, checkpoints) and executor (ledger, query history)"
   vpc_id      = aws_vpc.main.id
 
   ingress {
     from_port       = 5432
-    to_port         = 5439
+    to_port         = 5432
     protocol        = "tcp"
-    security_groups = [aws_security_group.app.id]
+    security_groups = [aws_security_group.app.id, aws_security_group.executor.id]
   }
+}
+
+resource "aws_secretsmanager_secret" "executor_service" {
+  name       = "bi-agent/${var.environment}/executor-service-auth"
+  kms_key_id = aws_kms_key.main.arn
 }
 
 data "aws_iam_policy_document" "ecs_assume" {
@@ -91,8 +163,26 @@ resource "aws_iam_role_policy_attachment" "execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Agent role: model inference only. It has no warehouse access; SQL runs in the executor
-# role below under the end user's propagated Identity Center identity.
+data "aws_iam_policy_document" "execution_secrets" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.executor_service.arn]
+  }
+
+  statement {
+    actions   = ["kms:Decrypt"]
+    resources = [aws_kms_key.main.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "execution_secrets" {
+  role   = aws_iam_role.execution.id
+  policy = data.aws_iam_policy_document.execution_secrets.json
+}
+
+# ---------------------------------------------------------------- agent (API task)
+# Model inference, artifacts and queueing only. It cannot assume the executor or query
+# roles and has no Redshift permissions: data is reachable only through the executor service.
 resource "aws_iam_role" "agent" {
   name               = "bi-agent-${var.environment}-agent"
   assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
@@ -112,6 +202,12 @@ data "aws_iam_policy_document" "agent" {
   }
 
   statement {
+    sid       = "ReportQueue"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.reports.arn]
+  }
+
+  statement {
     sid       = "Kms"
     actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
     resources = [aws_kms_key.main.arn]
@@ -123,38 +219,96 @@ resource "aws_iam_role_policy" "agent" {
   policy = data.aws_iam_policy_document.agent.json
 }
 
-# Executor role: assumed with an identity-enhanced session (sts:SetContext) so Redshift
-# applies RLS, masking and grants to the real user.
-resource "aws_iam_role" "executor" {
-  name = "bi-agent-${var.environment}-executor"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { AWS = aws_iam_role.agent.arn }
-      Action    = ["sts:AssumeRole", "sts:SetContext"]
-    }]
-  })
+# ---------------------------------------------------------------- executor task
+resource "aws_iam_role" "executor_task" {
+  name               = "bi-agent-${var.environment}-executor-task"
+  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
 }
 
-data "aws_iam_policy_document" "executor" {
+data "aws_iam_policy_document" "executor_task" {
   statement {
-    sid = "DataApiOnWorkgroup"
-    actions = [
-      "redshift-data:ExecuteStatement", "redshift-data:DescribeStatement", "redshift-data:GetStatementResult",
-      "redshift-data:CancelStatement",
-    ]
+    sid       = "IdentityEnhancedQuerySession"
+    actions   = ["sts:AssumeRole", "sts:SetContext"]
+    resources = [aws_iam_role.query.arn]
+  }
+
+  statement {
+    sid       = "KmsForLedger"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+    resources = [aws_kms_key.main.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "executor_task" {
+  role   = aws_iam_role.executor_task.id
+  policy = data.aws_iam_policy_document.executor_task.json
+}
+
+# ---------------------------------------------------------------- identity-enhanced query role
+# Assumable ONLY by the executor task role, with sts:SetContext carrying the user's
+# Identity Center context, so Redshift applies RLS, masking and grants to the real user.
+data "aws_iam_policy_document" "query_trust" {
+  statement {
+    actions = ["sts:AssumeRole", "sts:SetContext"]
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.executor_task.arn]
+    }
+  }
+}
+
+resource "aws_iam_role" "query" {
+  name               = "bi-agent-${var.environment}-query"
+  assume_role_policy = data.aws_iam_policy_document.query_trust.json
+}
+
+data "aws_iam_policy_document" "query" {
+  statement {
+    sid       = "DataApiOnWorkgroup"
+    actions   = ["redshift-data:ExecuteStatement"]
     resources = [aws_redshiftserverless_workgroup.main.arn]
   }
 
   statement {
-    sid       = "StatementsReadback"
+    sid       = "OwnStatementsReadback"
     actions   = ["redshift-data:DescribeStatement", "redshift-data:GetStatementResult", "redshift-data:CancelStatement"]
     resources = ["*"]
   }
 }
 
-resource "aws_iam_role_policy" "executor" {
-  role   = aws_iam_role.executor.id
-  policy = data.aws_iam_policy_document.executor.json
+resource "aws_iam_role_policy" "query" {
+  role   = aws_iam_role.query.id
+  policy = data.aws_iam_policy_document.query.json
+}
+
+# ---------------------------------------------------------------- report worker
+# Renders reports from already-authorized result artifacts. No Redshift, no executor.
+resource "aws_iam_role" "report_worker" {
+  name               = "bi-agent-${var.environment}-report-worker"
+  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+}
+
+data "aws_iam_policy_document" "report_worker" {
+  statement {
+    sid       = "ConsumeReportJobs"
+    actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"]
+    resources = [aws_sqs_queue.reports.arn]
+  }
+
+  statement {
+    sid       = "ResultsInReportsOut"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/results/*", "${aws_s3_bucket.artifacts.arn}/reports/*"]
+  }
+
+  statement {
+    sid       = "Kms"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+    resources = [aws_kms_key.main.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "report_worker" {
+  role   = aws_iam_role.report_worker.id
+  policy = data.aws_iam_policy_document.report_worker.json
 }

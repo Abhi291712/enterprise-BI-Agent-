@@ -36,7 +36,7 @@ resource "aws_security_group" "endpoints" {
     from_port       = 443
     to_port         = 443
     protocol        = "tcp"
-    security_groups = [aws_security_group.app.id]
+    security_groups = [aws_security_group.app.id, aws_security_group.executor.id, aws_security_group.worker.id]
   }
 }
 
