@@ -1,4 +1,4 @@
-# Autonomous Business Intelligence & SQL Analytics Agent — Master Architecture v1.2
+# Autonomous Business Intelligence & SQL Analytics Agent — Master Architecture v1.2 (design frozen)
 
 AWS reference architecture · Regional banking · v1.2 design baseline (frozen 29 Nov 2026)
 
@@ -439,6 +439,180 @@ resolves entitlements itself, authorizes, compiles or re-validates SQL, applies 
 (atomically per principal), and keeps its own ledger and audit. The agent role cannot assume the executor or
 query roles, and the report worker has no warehouse access. Details, tests and the implemented-vs-designed
 comparison: `docs/v1.2.1-executor-isolation.md`.
+
+## v1.2.2 amendment — security hardening
+
+Exploratory disclosure control, a shared transactional security store across executor replicas, case-level
+fraud isolation, fail-closed production mode, execution budgets, artifact authorization and an identity-context
+trust policy. Actual test results and the local-vs-AWS table: `docs/v1.2.2-security-hardening.md`.
+
+## 16 Global Enterprise Scaling Strategy (design only)
+
+> **Architecture status: frozen.** The design and the service boundaries are frozen: a modular monolith
+> (API + agent), an isolated SQL executor, an isolated report worker, and the IdP / Identity Center as the only
+> token issuer. Work continues on implementation bugs, security fixes, AWS integration and benchmarking.
+> Nothing in this section is implemented. The global-scale figures are **hypothetical design assumptions**.
+> They are not measured results and not the statistics of any real bank. "Citi-scale" means a large
+> multinational bank in general, not a description of Citi's actual systems.
+
+### 16.1 Three views: implemented, proposed regional AWS, future global
+
+| Component | Implemented in this repository | Proposed regional AWS (this bank) | Future global bank |
+| --- | --- | --- | --- |
+| Users / questions | Synthetic data and tests | 1,000 users, 2,000 per workday, 44,000 per month (§10) | 50,000 users, 300,000–500,000 per workday (assumed) |
+| Shape | Modular monolith plus two isolated services, local or Docker Compose | Same shape on ECS Fargate, Multi-AZ (Terraform written, never applied) | Multi-region and multi-cell. Each cell runs the same shape |
+| API + agent | One process; conversations and checkpoints in memory | Stateless replicas; conversations and LangGraph checkpoints in Aurora | Modular monolith per cell |
+| SQL executor | Separate service, 2 replicas tested | Separate service, Redshift Data API with trusted identity propagation (adapter not built) | Domain-specific executors, one per data domain and security boundary |
+| Warehouse / RLS | DuckDB with emulated RLS views | Redshift Serverless with native RLS and masking | Regional warehouses; data stays in its jurisdiction |
+| Semantic layer | In-process compiler and registry | Internal module (MetricFlow-compatible) | Governed centrally, versioned, deployed per region |
+| LLM | Offline rule-based stand-in; Bedrock adapter untested | Bedrock with token budgets | Regional LLM gateway: quotas, admission control, routing, cache |
+| Privacy / security ledger | SQLite locally, PostgreSQL in CI | Aurora PostgreSQL | Partitioned by **data boundary** (§16.6) |
+| Audit | In memory, per replica | Aurora plus export to S3 Object Lock | Partitioned per-cell streams, signed checkpoints (§16.7) |
+| Identity | Demo Ed25519 IdP, development only | Corporate OIDC → IAM Identity Center → `AssumeRole` with user context | Enterprise-wide federation; the user's legal entity drives routing |
+| Report worker | Separate component | ECS plus SQS | Independently scaled per cell |
+| Routing | None | None (one deployment) | Thin, jurisdiction-aware cell router (§16.4) |
+
+### 16.2 Workload assumptions and capacity (hypothetical)
+
+Inputs: 300,000–500,000 questions in an 8-hour working day, a peak of 5× the average, 20 s mean latency, and
+the §10 workflow mix (an average of 3.0 LLM calls, 1.89 warehouse statements, ~16,300 input and ~1,650 output
+tokens per question).
+
+| Quantity | 300,000 / day | 500,000 / day |
+| --- | --- | --- |
+| Average questions / s | 10.4 | 17.4 |
+| Peak questions / s (5×) | 52 | 87 |
+| Concurrent in-flight questions at peak (Little's law, 20 s) | ~1,040 | ~1,740 |
+| LLM calls / s at peak | ~156 | ~260 |
+| Warehouse statements / s at peak (before cache) | ~98 | ~164 |
+| Input tokens / min at peak | ~51 M | ~85 M |
+| Output tokens / min at peak | ~5.2 M | ~8.6 M |
+
+At this scale the application tier is not the constraint. A horizontally scaled modular monolith handles
+~1,700 concurrent requests if downstream capacity exists. The constraints are model throughput, warehouse
+concurrency and database connections.
+
+### 16.3 Cell-based deployment and static stability
+
+- A **cell** is a complete, independent copy of the stack: API + agent, executors, report worker, Aurora,
+  queues and cache, inside one approved region. A region can hold several cells, which isolates failures and
+  business units (bulkheads).
+- **Static stability:** cells keep serving with their last approved configuration, metric versions, policies
+  and routing table if the global control plane is unavailable. The control plane distributes configuration;
+  it is never on the request path.
+- New configuration is rolled out cell by cell, with automatic rollback.
+
+### 16.4 Jurisdiction-aware cell routing
+
+- The router is a thin, horizontally scaled layer with a cached mapping. It is statically stable, like the
+  cells.
+- The routing key is not just `user_id`. It combines the user's **legal entity, data jurisdiction, business
+  domain and authorized data scope**, taken from the federated identity.
+- **Failover stays inside approved jurisdictions.** If an EU cell fails, EU users go to another approved EU
+  cell. If none is available, they get a degraded "unavailable" response, never a US cell.
+
+### 16.5 Regional LLM gateway and inference restrictions
+
+- Model-specific quota and capacity planning, per region and account. Bedrock quotas differ by model, region
+  and endpoint. Output tokens can consume quota at a higher rate.
+- Admission control, priority queues and backpressure. A user gets "please wait", and the system does not
+  fall over.
+- Cost and throughput levers: smaller models for intent classification; deterministic certified compilation
+  and templated answers, which use no SQL-writing LLM call; permission-aware answer caching, keyed by
+  principal scope and snapshot.
+- **Provisioned Throughput is an option to validate, not a requirement.** Whether it lowers cost depends on
+  utilization and pricing.
+- **Regional inference restriction:** cross-region inference can increase capacity, but it may process
+  prompts in another region. In regulated jurisdictions it is limited to approved regions or disabled.
+
+### 16.6 Cross-cell privacy enforcement
+
+The shared ledger was introduced so that two executor replicas cannot be used to bypass differencing
+protection. The same bypass reappears if two cells expose the **same dataset** with separate ledgers.
+
+- The privacy enforcement boundary follows the **data access boundary**, not the cell boundary.
+- A dataset reachable from one cell uses that cell's ledger.
+- A dataset reachable from several cells (for example a global finance mart) uses one coordinated ledger for
+  that dataset, or a single owning executor domain that all cells call.
+- Colluding users cannot be stopped by any per-principal ledger. Group-level release limits or noise
+  mechanisms would be needed, which is future research and out of scope.
+
+### 16.7 Distributed, tamper-evident audit
+
+- Audit streams are partitioned per cell; there is no single global hash chain, which would serialize every
+  write.
+- Each event is written durably before it is acknowledged; the chain is hash-linked within its partition;
+  signed checkpoints are taken periodically; storage is immutable (S3 Object Lock).
+- A central compliance view sees authorized **metadata** only. It does not copy regulated data across
+  jurisdictions.
+
+### 16.8 Data residency scope
+
+Residency covers everything derived from regulated data, not just the warehouse: LLM prompts and responses,
+embeddings and the vector store, the answer and result caches, logs, traces and telemetry, backups and
+snapshots, report artifacts, and support or operator access.
+
+### 16.9 Disaster recovery (illustrative targets, not approved SLAs)
+
+| Component | Proposed RPO | Proposed RTO |
+| --- | --- | --- |
+| Security and privacy ledger | Zero acknowledged-transaction loss within the regional HA boundary (Multi-AZ) | 5 min |
+| Conversation state | 5 min | 15 min |
+| Analytics warehouse | 1 h | 60 min |
+| Report artifacts | 15 min | 60 min |
+| Audit records | Zero acknowledged-event loss | 15 min |
+
+- Cross-region recovery goes only to approved jurisdictions.
+- Aurora Global Database replication lag is typically under one second. The RPO of an **unplanned**
+  cross-region failover depends on the actual lag at the moment of failure, so a one-second RPO is not
+  guaranteed.
+- **After any failover, fail closed:** privacy history, execution ledgers and authorization state are
+  reconciled before sensitive analytical queries resume. Losing ledger entries would erase the record of
+  earlier disclosures and weaken differencing protection. If security-state consistency cannot be
+  established, sensitive queries stay blocked.
+
+### 16.10 Downstream capacity planning
+
+- **Bedrock:** tokens per minute and requests per minute per model and region; the gateway quotas in §16.5.
+- **Redshift:** concurrency and RPU scaling, workload management queues per business unit (bulkheads), and a
+  result cache. At peak, before caching, the warehouse sees ~100–165 statements per second (§16.2).
+- **Aurora / PostgreSQL:** connection pooling sized per cell. **RDS Proxy is optional.** Its pinning
+  behavior with transaction-scoped advisory locks (`pg_advisory_xact_lock`) and its multiplexing benefit must
+  be benchmarked first.
+- **Queues:** SQS depth-based scaling for reports, with backpressure to the API.
+- Load tests run **per cell**, against the real downstream services, before any capacity claim.
+
+### 16.11 Cost: keep the two numbers separate
+
+| Measure (regional baseline, §10) | Value |
+| --- | --- |
+| Budgeted inference per question | $0.0758 |
+| Total baseline AWS (inference + Redshift + other) per question | $5,978.30 / 44,000 ≈ **$0.1359** |
+| Inference at 300,000–500,000 questions/day, current mix and rates, no caching | ≈ $0.50 M–$0.83 M per month (22 days) |
+
+- Infrastructure cost does not scale linearly. It needs cell sizing and real benchmarks, so it is not
+  extrapolated here.
+- Optimization levers: caching, smaller models, templated certified answers and prompt reduction.
+  Provisioned Throughput only where measured utilization justifies it. These lower cost but come with no
+  guarantee of a specific saving.
+
+### 16.12 What changes, and what does not
+
+What stays the same at global scale:
+- The modular monolith inside a cell.
+- An executor isolated by security boundary.
+- Identity propagated to the warehouse.
+- Deterministic certified metrics.
+
+What gets added, and only when scale justifies it:
+- A cell router.
+- A regional LLM gateway.
+- Centrally governed semantic configuration.
+- Domain-specific executors.
+- A data-boundary-aware privacy ledger.
+- Partitioned audit.
+
+These are platform services shared by many teams, not a breakup of the agent into microservices.
 
 ## Technical appendices (planned)
 
