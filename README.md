@@ -58,7 +58,7 @@ authorization stays on the server.
 python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-pytest -q                                   # 100 tests: contracts, gateway, security, executor boundary, API, IaC
+pytest -q                                   # 171 tests: contracts, security, executor, multi-replica, API, IaC
 python -m bi_agent.demo                     # the v1.2 flagship conversation, end to end
 python -m bi_agent.evaluation.harness       # 15 golden banking conversations, release gates
 ```
@@ -66,7 +66,7 @@ python -m bi_agent.evaluation.harness       # 15 golden banking conversations, r
 ### Run as separate services (isolation)
 
 ```bash
-docker compose up --build                   # idp :8090, api :8000, executor private (no host port)
+docker compose up --build                   # ui :8080, idp :8090, api :8000; 2 executors + postgres private
 TOKEN=$(curl -s -X POST localhost:8090/token -H 'Content-Type: application/json' -d '{"username":"cfo"}' \
         | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 curl -s -X POST localhost:8000/v1/conversations -H "Authorization: Bearer $TOKEN"
