@@ -4,6 +4,7 @@
 #   postgres  shared transactional security store for the executor replicas (stands in for Aurora):
 #             privacy history + reservations, idempotency ledger, token use counters, budgets
 #   api       FastAPI + LangGraph agent - no signing key, no database, reaches data only via executor
+#   ui        React UI behind nginx (static files + same-origin proxy to api and the demo IdP)
 #
 # Development mode only (BI_AGENT_ENV is not "production"): the demo IdP refuses to start in production.
 #
@@ -72,6 +73,17 @@ services:
       executor: {condition: service_healthy}
     ports: ["${API_PORT:-8000}:8000"]
     networks: [edge, data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      retries: 20
+
+  ui:
+    build: ./frontend
+    ports: ["${UI_PORT:-8080}:8080"]
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [edge]          # reaches the API and demo IdP only; never the executor or data networks
 
 networks:
   edge: {}

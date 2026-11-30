@@ -12,3 +12,6 @@ eval-report.md
 .terraform/
 *.tfstate*
 .terraform.lock.hcl
+frontend/node_modules/
+frontend/dist/
+ui-screenshots/

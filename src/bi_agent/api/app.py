@@ -139,6 +139,15 @@ def create_app(stack: Stack | None = None, sync: bool | None = None) -> FastAPI:
     def health() -> dict:
         return {"status": "ok", "snapshot": gateway.snapshots().latest}
 
+    @app.get("/v1/me")
+    def me(s: UserSession = Depends(session)) -> dict:
+        """Display context for the UI only. Every authorization decision stays server-side."""
+        p = s.principal
+        return {"user_id": p.user_id, "roles": sorted(p.roles), "approver": p.approver,
+                "allowed_states": sorted(p.allowed_states) if p.allowed_states is not None else None,
+                "allowed_products": sorted(p.allowed_products) if p.allowed_products is not None else None,
+                "fraud_cases": sorted(p.fraud_cases), "permission_version": p.permission_version}
+
     @app.post("/v1/conversations", status_code=201)
     def create_conversation(s: UserSession = Depends(session)) -> dict:
         c = agent.store.create(s.principal_ref)
@@ -296,6 +305,13 @@ def create_app(stack: Stack | None = None, sync: bool | None = None) -> FastAPI:
             raise HTTPException(403, str(e))
         agent.audit.record("report.decided", s.principal_ref, report_id=report_id, approved=body.approve)
         return {"report_id": rep.report_id, "state": rep.state.value, "approver": rep.approver}
+
+    @app.get("/v1/reports")
+    def list_reports(s: UserSession = Depends(session)) -> dict:
+        return {"reports": [{"report_id": r.report_id, "title": r.title, "state": r.state.value,
+                             "relation": why, "created_at": r.created_at.isoformat(),
+                             "requested_by_me": r.requester == s.principal_ref, "approver": r.approver}
+                            for r, why in reports.visible(s.principal)]}
 
     @app.get("/v1/reports/{report_id}", response_class=HTMLResponse)
     def get_report(report_id: str, s: UserSession = Depends(session)):

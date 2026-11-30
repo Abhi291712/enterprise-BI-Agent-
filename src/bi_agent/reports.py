@@ -121,6 +121,24 @@ class ReportService:
                                         f"Approved by {html.escape(approver.principal_ref)}.")
         return rep
 
+    def visible(self, principal: Principal) -> list[tuple[Report, str]]:
+        """Reports this principal may open, with why: their own, ones they decided, and drafts they
+        can review (same rules as fetch). Used for the UI list / approver inbox."""
+        out = []
+        for rep in self.reports.values():
+            try:
+                self.fetch(principal, rep.report_id)
+            except ReportError:
+                continue
+            if rep.requester == principal.principal_ref:
+                why = "mine"
+            elif rep.state == ReportState.DRAFT:
+                why = "to_review"
+            else:
+                why = "decided"
+            out.append((rep, why))
+        return sorted(out, key=lambda x: x[0].created_at, reverse=True)
+
     def fetch(self, principal: Principal, report_id: str) -> Report:
         rep = self.reports.get(report_id)
         if rep is None:

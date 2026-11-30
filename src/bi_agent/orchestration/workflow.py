@@ -210,7 +210,9 @@ class Agent:
                      if t.result_id and t.result_id in self.store.results), None)
         reusable = (last is not None and last.request_id == req.request_id
                     and last.permission_version == tc.principal.permission_version
-                    and last.snapshot_id == req.snapshot_id and last.owner == tc.principal.principal_ref)
+                    and last.snapshot_id == req.snapshot_id and last.owner == tc.principal.principal_ref
+                    # a diagnostic result holds contributor rows, not the metric series: re-query instead
+                    and last.route != "diagnostic")
         if reusable:
             tc.notes.append("Re-charted the previous authorized result; no new query was run.")
             rows = [dict(r) for r in last.rows]

@@ -44,6 +44,14 @@ the **report worker** (no warehouse access) — plus an identity provider that i
 | Reviewed feedback loop: corrections publish to retrieval only after independent review, gateway check and regression gate; rollback | `feedback/loop.py` |
 | Tamper-evident audit ledger kept separate from deletable chat history | `audit.py` |
 
+## Web UI
+
+A React UI lives in [`frontend/`](frontend/README.md). It has demo sign-in, chat with live progress,
+certified and exploratory badges, charts, an evidence panel, removable context chips with undo,
+clarification buttons, and report requests with an approver inbox. Run it with `npm run dev` against the
+local API, or use `docker compose up` and open http://localhost:8080. The UI only signs users in;
+authorization stays on the server.
+
 ## Quick start
 
 ```bash

@@ -54,21 +54,47 @@ jobs:
       - run: terraform -chdir=terraform init -backend=false
       - run: terraform -chdir=terraform validate
 
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
   compose-e2e:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, frontend]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install httpx
+      - run: pip install httpx playwright
+      - run: python -m playwright install --with-deps chromium
       - run: docker compose config --quiet
-      - name: Start the stack (IdP, 2 executor replicas, PostgreSQL store, API)
+      - name: Start the stack (IdP, 2 executor replicas, PostgreSQL store, API, UI)
         run: docker compose up -d --build --wait --wait-timeout 300
       - run: docker compose ps
       - name: End-to-end checks through public ports
         run: python scripts/compose_e2e.py
+      - name: Browser end-to-end through the UI (nginx, same-origin proxy, CSP enforced)
+        run: python scripts/ui_smoke.py http://127.0.0.1:8080 ui-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshots
+          path: ui-screenshots
+          if-no-files-found: ignore
       - name: Executor replicas share one store
         run: test "$(docker compose ps -q executor | wc -l)" -eq 2
       - name: Logs on failure

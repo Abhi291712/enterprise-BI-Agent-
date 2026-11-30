@@ -183,3 +183,17 @@ def test_demo_login_via_mounted_idp(client):
     assert r.status_code == 200
     tok = r.json()["access_token"]
     assert client.post("/v1/conversations", headers={"Authorization": f"Bearer {tok}"}).status_code == 201
+
+
+def test_me_and_report_list_for_ui(client):
+    me = client.get("/v1/me", headers=H("west_rm", False)).json()
+    assert me["allowed_states"] == ["AZ", "CA", "NV"] and "regional_manager" in me["roles"]
+    conv = new_conv(client, "west_rm")
+    q = ask(client, conv, "Card revenue in California for Q3 2026", 0, user="west_rm").json()
+    rid = client.get(f"/v1/runs/{q['run_id']}", headers=H("west_rm", False)).json()["result"]["result_id"]
+    rep = client.post("/v1/reports", headers=H("west_rm", False), json={"result_ids": [rid], "title": "CA Q3"}).json()
+    mine = client.get("/v1/reports", headers=H("west_rm", False)).json()["reports"]
+    assert [r["relation"] for r in mine if r["report_id"] == rep["report_id"]] == ["mine"]
+    inbox = client.get("/v1/reports", headers=H("cfo", False)).json()["reports"]
+    assert any(r["report_id"] == rep["report_id"] and r["relation"] == "to_review" for r in inbox)
+    assert not client.get("/v1/reports", headers=H("analyst", False)).json()["reports"]  # no access

@@ -150,3 +150,13 @@ def test_query_budget_and_cost_evidence(chat):
     r = c.ask("Why did it decline?")
     assert r["evidence"]["llm_calls"] >= 1 and float(r["evidence"]["est_inference_usd"]) > 0
     assert len(r["evidence"]["query_ids"]) <= 8
+
+
+def test_chart_after_diagnostic_requeries_the_series(chat):
+    c = chat("cfo")
+    c.ask("What was card revenue in California for Q3 2026?")
+    c.ask("Why did it drop?")
+    r = c.ask("Show it as a bar chart")
+    assert r["status"] == "succeeded", r
+    rows = r.get("rows") or r.get("answer", {}).get("rows")
+    assert rows and "period_start" in rows[0]
