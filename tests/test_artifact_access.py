@@ -43,3 +43,26 @@ def test_approvers_lose_access_after_decision_unless_deciding(svc):
     assert svc.fetch(CFO, rep.report_id).state.value == "approved"
     with pytest.raises(ReportError, match="not your report"):
         svc.fetch(other_approver, rep.report_id)  # no blanket approver read access
+
+
+def test_restricted_metric_report_needs_metric_role(svc):
+    fraud = Principal("fraud@bank.example", frozenset({"fraud_analyst"}), fraud_cases=frozenset({"CASE-1042"}))
+    svc.store.results["r2"] = StoredResult("r2", "q2", fraud.principal_ref, fraud.permission_version, "v2026q3_1",
+                                           [{"value": 1}], ["value"], ["q"], "certified", metric_id="fraud_loss")
+    rep = svc.create(fraud, ["r2"], "fraud")
+    finance_approver = Principal("fin@bank.example", frozenset({"finance_analyst"}), approver=True)
+    with pytest.raises(ReportError, match="outside your entitlements"):
+        svc.decide(finance_approver, rep.report_id, True)  # approver lacks a fraud role
+    svc.fetch(CFO, rep.report_id)  # cfo is in fraud_loss.restricted_roles
+
+
+def test_case_report_readable_only_with_the_case(svc):
+    fraud = Principal("fraud@bank.example", frozenset({"fraud_analyst"}), fraud_cases=frozenset({"CASE-1042"}))
+    svc.store.results["r3"] = StoredResult("r3", "q3", fraud.principal_ref, fraud.permission_version, "v2026q3_1",
+                                           [{"value": 1}], ["value"], ["q"], "certified",
+                                           metric_id="case_fraud_loss", case_id="CASE-1042")
+    rep = svc.create(fraud, ["r3"], "case")
+    lead = Principal("lead@bank.example", frozenset({"fraud_analyst"}), approver=True,
+                     fraud_cases=frozenset({"CASE-2077"}))
+    with pytest.raises(ReportError, match="outside your entitlements"):
+        svc.fetch(lead, rep.report_id)  # fraud role, but not assigned to this case

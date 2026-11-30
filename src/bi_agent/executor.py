@@ -16,10 +16,12 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 
 import duckdb
+import sqlglot
 
 from bi_agent.contracts import ProposalRejected
 from bi_agent.security.authz import Principal
@@ -28,6 +30,7 @@ from bi_agent.semantic.registry import DIM_COLUMNS, FACT_COLUMNS
 from bi_agent.sqlsafety.validator import rewrite_to_rls_views, validate
 
 ROW_CAP = 5_000
+HEARTBEAT_S = 10
 CASE_ID = re.compile(r"CASE-\d{1,10}")
 TIMEOUT_S = 25.0
 
@@ -53,15 +56,22 @@ class ExecutionLedger:
 
     # In-process ledger (single process only). The executor service uses the shared
     # transactional `StoreLedger` instead, so replays hold across replicas and restarts.
-    def begin(self, key: str) -> QueryResult | None:
+    def begin(self, key: str):
         with self._lock:
-            return self.entries.get(key)
+            hit = self.entries.get(key)
+        return (hit, None) if hit is not None else (None, key)
 
-    def complete(self, key: str, result: QueryResult) -> None:
+    def heartbeat(self, claim) -> None:
+        return None
+
+    def set_statement(self, claim, statement_id: str) -> None:
+        return None
+
+    def complete(self, claim, result: QueryResult) -> None:
         with self._lock:
-            self.entries[key] = result
+            self.entries[claim] = result
 
-    def abort(self, key: str) -> None:
+    def abort(self, claim) -> None:
         return None
 
 
@@ -146,58 +156,113 @@ class Executor:
 
     # -- execution -------------------------------------------------------------------------
     def run(self, principal: Principal, sql: str, params: dict, snapshot_id: str, logical_id: str,
-            run_id: str | None = None, case_id: str | None = None, idempotent: bool = True) -> QueryResult:
+            run_id: str | None = None, case_id: str | None = None, idempotent: bool = True,
+            trusted: bool = False, before_statement: Callable[[], float] | None = None,
+            should_cancel: Callable[[], bool] | None = None) -> QueryResult:
+        """Run one statement under the principal's RLS views.
+
+        trusted=True is ONLY for SQL the executor itself generated (privacy probes): it skips the
+        model-facing validator (which forbids UNION) but still runs through the RLS rewrite.
+        before_statement charges the physical statement budget and returns the seconds left before
+        the run's shared deadline. should_cancel is polled while the statement runs (cross-replica).
+        """
         if not self.snapshot_exists(snapshot_id):
             raise ProposalRejected(f"snapshot {snapshot_id} is not published")
         schema = snapshot_schema(snapshot_id)
-        check = validate(sql, schema)
-        if not check.ok:
-            raise ProposalRejected("SQL failed validation: " + check.feedback())
+        if trusted:
+            tree = sqlglot.parse_one(sql, read="duckdb")
+        else:
+            check = validate(sql, schema)
+            if not check.ok:
+                raise ProposalRejected("SQL failed validation: " + check.feedback())
+            tree = check.tree
 
         key = idempotency_key(principal, sql, params, snapshot_id, f"{logical_id}|{case_id}")
-        cached = self.ledger.begin(key) if idempotent else None
+        cached, claim = self.ledger.begin(key) if idempotent else (None, None)
         if cached is not None:
             return QueryResult(**{**cached.__dict__, "replayed": True})
+        if claim is not None and getattr(claim, "previous_statement", None):
+            self.reconcile(claim.previous_statement)
+        if should_cancel and should_cancel():
+            if claim is not None:
+                self.ledger.abort(claim)
+            raise QueryCancelled("query cancelled")
+        timeout = TIMEOUT_S
         try:
-            result = self._execute(principal, check, schema, sql, params, snapshot_id, run_id, case_id)
+            if before_statement:
+                timeout = max(0.0, min(TIMEOUT_S, before_statement()))
+            result = self._execute(principal, tree, schema, sql, params, snapshot_id, run_id, case_id,
+                                   timeout, should_cancel, claim)
         except BaseException:
-            if idempotent:
-                self.ledger.abort(key)
+            if claim is not None:
+                self.ledger.abort(claim)
             raise
-        if idempotent:
-            self.ledger.complete(key, result)
+        if claim is not None:
+            self.ledger.complete(claim, result)  # raises LeaseLost if another replica took over
         return result
 
-    def _execute(self, principal, check, schema, sql, params, snapshot_id, run_id, case_id) -> QueryResult:
+    def reconcile(self, statement_id: str) -> str:
+        """A crashed owner left a statement behind. Local DuckDB statements die with their process.
+        Against Redshift this calls DescribeStatement and CancelStatement before re-running."""
+        return "abandoned"
 
-        rewritten = rewrite_to_rls_views(check.tree, schema)
+    def _execute(self, principal, tree, schema, sql, params, snapshot_id, run_id, case_id,
+                 timeout, should_cancel, claim) -> QueryResult:
+        rewritten = rewrite_to_rls_views(tree, schema)
         cur = self._scoped_connection(principal, snapshot_id, case_id)
+        query_id = f"q_{uuid.uuid4().hex[:12]}"
+        if claim is not None:
+            self.ledger.set_statement(claim, query_id)
         if run_id:
             self._cancel[run_id] = cur
-        timer = threading.Timer(TIMEOUT_S, cur.interrupt)
-        timer.start()
+        state = {"why": None}
+        done = threading.Event()
+
+        def watch() -> None:  # deadline, cross-replica cancel, and lease heartbeat for this statement
+            deadline = time.monotonic() + timeout
+            beat = time.monotonic()
+            while not done.wait(0.2):
+                try:
+                    if time.monotonic() >= deadline:
+                        state["why"] = "timeout"
+                    elif should_cancel and should_cancel():
+                        state["why"] = "cancelled"
+                    elif claim is not None and time.monotonic() - beat > HEARTBEAT_S:
+                        self.ledger.heartbeat(claim)
+                        beat = time.monotonic()
+                except Exception:  # lease lost or store unreachable: stop rather than run unowned
+                    state["why"] = "lease"
+                if state["why"]:
+                    cur.interrupt()
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
         t0 = time.perf_counter()
         try:
             rel = cur.execute(rewritten, params)
             cols = [d[0] for d in rel.description]
             raw = rel.fetchmany(ROW_CAP + 1)
         except duckdb.InterruptException as e:
-            if run_id and run_id not in self._cancel:
+            why = state["why"] or ("cancelled" if run_id and run_id not in self._cancel else "timeout")
+            if why == "cancelled":
                 raise QueryCancelled("query cancelled") from e
-            raise QueryTimeout(f"query exceeded {TIMEOUT_S}s") from e
+            if why == "lease":
+                raise QueryCancelled("execution lease lost; stopped") from e
+            raise QueryTimeout(f"query exceeded {timeout:.0f}s") from e
         finally:
-            timer.cancel()
+            done.set()
+            watcher.join(1)
             if run_id:
                 self._cancel.pop(run_id, None)
             cur.close()
         truncated = len(raw) > ROW_CAP
         rows = [dict(zip(cols, (_plain(v) for v in r), strict=True)) for r in raw[:ROW_CAP]]
-        result = QueryResult(
-            query_id=f"q_{uuid.uuid4().hex[:12]}", snapshot_id=snapshot_id, columns=cols, rows=rows,
+        return QueryResult(
+            query_id=query_id, snapshot_id=snapshot_id, columns=cols, rows=rows,
             sql_hash=hashlib.sha256(sql.encode()).hexdigest()[:16],
             elapsed_ms=int((time.perf_counter() - t0) * 1000), truncated=truncated,
         )
-        return result
 
     def cancel(self, run_id: str) -> bool:
         cur = self._cancel.pop(run_id, None)

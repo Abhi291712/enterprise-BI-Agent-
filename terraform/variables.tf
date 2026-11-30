@@ -82,3 +82,16 @@ variable "identity_store_arn" {
     error_message = "Must be an identity store ARN."
   }
 }
+
+# ---------------------------------------------------------------- retention (v1.2.3)
+variable "result_artifact_retention_days" {
+  description = "Days before stored query result artifacts (results/) expire"
+  type        = number
+  default     = 30
+}
+
+variable "report_retention_days" {
+  description = "Records-retention period for approved reports (reports/); set by the bank's records policy"
+  type        = number
+  default     = 2555 # ~7 years: illustrative, confirm with records management and legal
+}

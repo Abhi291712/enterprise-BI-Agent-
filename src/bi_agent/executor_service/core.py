@@ -12,7 +12,11 @@ service, regardless of what the agent did before:
    transactional store (holds across replicas and restarts - v1.2.2);
 6. execute through row-level-security views under the user's scope, idempotently;
 7. apply disclosure control before any row is returned;
-8. record its own tamper-evident audit trail.
+8. record a tamper-evident audit trail in the shared store.
+
+v1.2.3: pairwise "region" differencing on the population source (fact table), physical
+statement budget + shared run deadline (probes included), lease/fencing on the idempotency
+ledger, cross-replica cancellation, and persistent entitlements and audit.
 
 A compromised agent can therefore at most act as users whose valid, run-bound,
 short-lived executor tokens it holds, and only through validated read-only queries.
@@ -20,6 +24,7 @@ short-lived executor tokens it holds, and only through validated read-only queri
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -29,17 +34,24 @@ from datetime import date
 
 import duckdb
 
-from bi_agent.audit import AuditLedger
 from bi_agent.cache import ResultCache, cache_key
-from bi_agent.contracts import AnalyticalRequest, Filter, FilterOp, ProposalRejected, Route
-from bi_agent.executor import Executor
+from bi_agent.contracts import AnalyticalRequest, ProposalRejected
+from bi_agent.executor import Executor, QueryCancelled
 from bi_agent.executor_service.directory import EntitlementDirectory, NotEntitled
-from bi_agent.executor_service.store import InProgress, Refused, SecurityStore, SqliteStore, StoreLedger
+from bi_agent.executor_service.store import (
+    InProgress,
+    LeaseLost,
+    Refused,
+    SecurityStore,
+    SqliteStore,
+    StoreAudit,
+    StoreLedger,
+)
 from bi_agent.identity.tokens import Claims, InvalidToken, TokenVerifier
-from bi_agent.privacy.disclosure import apply_min_group, differencing_check
+from bi_agent.privacy.disclosure import MIN_GROUP, apply_min_group
 from bi_agent.privacy.exploratory import UnsafeQuery, analyze
 from bi_agent.security.authz import Principal, Unauthorized, authorize
-from bi_agent.semantic.compiler import compile_request, snapshot_schema
+from bi_agent.semantic.compiler import _range, compile_request, region_population_sql, snapshot_schema
 from bi_agent.semantic.registry import METRICS
 from bi_agent.sqlsafety.validator import validate
 
@@ -48,6 +60,12 @@ MAX_USES_PER_TOKEN = 12  # one run-bound token: base query + diagnostic budget +
 # Execution budgets, independent of token limits and of the LLM token budget (v1.2.2).
 RUN_QUERY_BUDGET = int(os.environ.get("BI_AGENT_RUN_QUERY_BUDGET", "10"))
 PRINCIPAL_HOURLY_BUDGET = int(os.environ.get("BI_AGENT_PRINCIPAL_HOURLY_BUDGET", "120"))
+# Physical warehouse statements per run (queries + privacy probes + population queries + retries)
+# and one shared deadline for the whole run (v1.2.3).
+RUN_STATEMENT_BUDGET = int(os.environ.get("BI_AGENT_RUN_STATEMENT_BUDGET", "40"))
+RUN_DEADLINE_S = float(os.environ.get("BI_AGENT_RUN_DEADLINE_S", "120"))
+HISTORY_WINDOW = int(os.environ.get("BI_AGENT_PRIVACY_HISTORY_WINDOW", "200"))
+PROBE_CHUNK = 25  # earlier requests compared per probe statement
 
 
 class ExecutorError(Exception):
@@ -90,17 +108,24 @@ class ExecResult:
     cached: bool = False
 
 
+def _canon(r: AnalyticalRequest) -> tuple:
+    start, end = _range(r)
+    return (start, end, tuple(sorted((f.dimension, f.op.value, tuple(sorted(f.values))) for f in r.filters)))
+
+
 class ExecutorCore:
     def __init__(self, con: duckdb.DuckDBPyConnection, verifier: TokenVerifier,
-                 directory: EntitlementDirectory | None = None, store: SecurityStore | None = None):
+                 directory: EntitlementDirectory | None = None, store: SecurityStore | None = None,
+                 instance_id: str | None = None):
         self.db = Executor(con)
         self.verifier = verifier
-        self.directory = directory or EntitlementDirectory()
-        self.audit = AuditLedger()
-        self.cache = ResultCache()
         # Shared transactional security state. Default: a private SQLite file (single-host dev).
         self.store = store or SqliteStore(os.path.join(tempfile.mkdtemp(prefix="bi-sec-"), "security.db"))
-        self.db.ledger = StoreLedger(self.store)
+        self.instance_id = instance_id or f"exec-{uuid.uuid4().hex[:8]}"
+        self.directory = directory or EntitlementDirectory(self.store)
+        self.audit = StoreAudit(self.store)
+        self.cache = ResultCache()
+        self.db.ledger = StoreLedger(self.store, self.instance_id)
 
     # ---------------------------------------------------------------- identity
     def authenticate(self, token: str, run_id: str | None) -> tuple[Claims, Principal]:
@@ -129,12 +154,29 @@ class ExecutorCore:
                 "fraud_cases": sorted(p.fraud_cases), "permission_version": p.permission_version,
                 "approver": p.approver}
 
+    # ---------------------------------------------------------------- budgets
     def _budget(self, p: Principal, run_id: str) -> None:
+        """Logical budget: user-visible query requests per run and per principal per hour."""
         try:
             self.store.consume_budget(run_id, p.principal_ref, RUN_QUERY_BUDGET, PRINCIPAL_HOURLY_BUDGET)
         except Refused as e:
             self.audit.record("budget.refused", p.principal_ref, run_id=run_id, reason=str(e))
             raise TooMany(str(e)) from None
+
+    def _statements(self, p: Principal, run_id: str, n: int = 1) -> float:
+        """Physical budget: every warehouse statement, internal ones included. Returns seconds left
+        before the run's shared deadline."""
+        try:
+            return self.store.consume_statements(run_id, n, RUN_STATEMENT_BUDGET, RUN_DEADLINE_S)
+        except Refused as e:
+            self.audit.record("budget.refused", p.principal_ref, run_id=run_id, reason=str(e))
+            raise TooMany(str(e)) from None
+
+    def _run(self, p: Principal, sql: str, params: dict, snapshot_id: str, logical_id: str, run_id: str,
+             case_id: str | None = None):
+        return self.db.run(p, sql, params, snapshot_id, logical_id=logical_id, run_id=run_id, case_id=case_id,
+                           before_statement=lambda: self._statements(p, run_id),
+                           should_cancel=lambda: self.store.is_cancelled(run_id))
 
     # ---------------------------------------------------------------- metadata
     def snapshots(self) -> dict:
@@ -147,20 +189,53 @@ class ExecutorCore:
                 "watermark": str(wm) if wm else None}
 
     # ---------------------------------------------------------------- privacy reservation
+    def _relevant(self, req: AnalyticalRequest, history: list[dict]) -> list[AnalyticalRequest]:
+        """Earlier requests on the same population source (fact table), whatever the metric, route
+        or snapshot, that differ from this one in period or filters."""
+        fact, mine = METRICS[req.metric_id].fact_table, _canon(req)
+        out = []
+        for h in history:
+            prev = AnalyticalRequest.model_validate(h)
+            m = METRICS.get(prev.metric_id)
+            if m and m.fact_table == fact and not m.requires_case and _canon(prev) != mine:
+                out.append(prev)
+        return out[-HISTORY_WINDOW:]
+
     def _reserve(self, p: Principal, req: AnalyticalRequest, run_id: str) -> str:
-        """Differencing check + reservation, atomic per principal across all replicas."""
+        """Pairwise differencing check + reservation, atomic per principal across all replicas."""
+        fact = METRICS[req.metric_id].fact_table
+        pre = self._relevant(req, self.store.pending_and_committed(p.principal_ref))
+        charged = math.ceil(len(pre) / PROBE_CHUNK)
+        left = self._statements(p, run_id, charged) if charged else RUN_DEADLINE_S  # charged BEFORE the lock
+
         def check(history: list[dict]) -> str | None:
-            prior = [AnalyticalRequest.model_validate(h) for h in history]
-            try:
-                return differencing_check(req, prior, lambda r, d, v: self._population(p, r, d, v),
-                                          lambda r: self._period_population(p, r))
-            except ProposalRejected:
-                return "disclosure safety of this query could not be established"
+            prior = self._relevant(req, history)
+            if math.ceil(len(prior) / PROBE_CHUNK) > charged + 1:  # tolerate one chunk of concurrent growth
+                return "disclosure safety could not be established; please retry"
+            for i in range(0, len(prior), PROBE_CHUNK):
+                sql, params = region_population_sql(req, fact, prior[i:i + PROBE_CHUNK])
+                try:
+                    res = self.db.run(p, sql, params, req.snapshot_id, logical_id="probe", idempotent=False,
+                                      trusted=True, before_statement=lambda: left)
+                except ProposalRejected:
+                    return "disclosure safety of this query could not be established"
+                if any(r["p"] is not None and r["p"] < MIN_GROUP for r in res.rows):
+                    return "this query and an earlier one differ by a group under the minimum size"
+            return None
+
         try:
             return self.store.reserve(p.principal_ref, req.model_dump(mode="json"), check)
         except Refused as e:
             self.audit.record("disclosure.refused", p.principal_ref, run_id=run_id, reason=str(e))
             raise Forbidden(str(e)) from None
+
+    def _release_and_map(self, rid: str | None, e: BaseException) -> None:
+        if rid:
+            self.store.release_reservation(rid)  # nothing disclosed: withdraw the reservation
+        if isinstance(e, InProgress):
+            raise Busy(str(e)) from None
+        if isinstance(e, LeaseLost):
+            raise Busy("another executor took over this query; retry to receive its result") from None
 
     # ---------------------------------------------------------------- certified
     def execute_certified(self, token: str, req: AnalyticalRequest, logical_id: str, run_id: str) -> ExecResult:
@@ -180,6 +255,8 @@ class ExecutorCore:
         if not check.ok:  # certified compiler defect: escalate, never run
             self.audit.record("compiler.defect", p.principal_ref, findings=check.feedback())
             raise BadRequest("certified compiler produced invalid SQL (escalated)")
+        if self.store.is_cancelled(run_id):
+            raise QueryCancelled("run cancelled")
         self._budget(p, run_id)
 
         # Only a case-scoped metric is exempt from aggregate disclosure rules, and only because
@@ -192,16 +269,11 @@ class ExecutorCore:
             if hit is not None:
                 res, cached = hit, True
             else:
-                res = self.db.run(p, compiled.sql, compiled.params, req.snapshot_id,
-                                  logical_id=f"{run_id}:{logical_id}", run_id=run_id, case_id=req.case_id)
+                res = self._run(p, compiled.sql, compiled.params, req.snapshot_id, f"{run_id}:{logical_id}",
+                                run_id, case_id=req.case_id)
                 cached = False
-        except InProgress as e:
-            if rid:
-                self.store.release_reservation(rid)
-            raise Busy(str(e)) from None
-        except BaseException:
-            if rid:
-                self.store.release_reservation(rid)  # nothing disclosed: withdraw the reservation
+        except BaseException as e:
+            self._release_and_map(rid, e)
             raise
         out = apply_min_group(res.rows, compiled.disclosure_column, exempt=case_scoped)
         if rid:
@@ -211,30 +283,10 @@ class ExecutorCore:
         self.audit.record("query.executed", p.principal_ref, run_id=run_id, query_id=res.query_id,
                           request_id=req.request_id, metric_id=req.metric_id, snapshot_id=req.snapshot_id,
                           sql_hash=res.sql_hash, suppressed=out.suppressed, cached=cached, case_id=req.case_id,
-                          filters=[f.model_dump(mode="json") for f in req.filters])
+                          filters=[f.model_dump(mode="json") for f in req.filters], executor=self.instance_id)
         cols = [c for c in res.columns if c != compiled.disclosure_column]
         return ExecResult(res.query_id, req.snapshot_id, cols, out.rows, res.sql_hash, out.notes,
                           replayed=res.replayed, cached=cached)
-
-    def _probe(self, p: Principal, probe: AnalyticalRequest) -> int:
-        c = compile_request(probe)
-        r = self.db.run(p, c.sql, c.params, probe.snapshot_id, logical_id="probe", idempotent=False)
-        return min((row.get("_population") or 0) for row in r.rows) if r.rows else 0
-
-    def _population(self, p: Principal, req: AnalyticalRequest, dim: str, values: set[str]) -> int:
-        probe = AnalyticalRequest.model_validate(req.model_copy(update={
-            "request_id": "probe", "dimensions": (), "comparison": None, "ranking": None, "route": Route.CERTIFIED,
-            "filters": tuple(f for f in req.filters if f.dimension != dim)
-            + (Filter(dimension=dim, op=FilterOp.IN, values=tuple(sorted(values))),),
-        }).model_dump())
-        return self._probe(p, probe)
-
-    def _period_population(self, p: Principal, req: AnalyticalRequest) -> int:
-        """Smallest group population in a date range, at the request's own grouping."""
-        probe = AnalyticalRequest.model_validate(req.model_copy(update={
-            "request_id": "probe", "comparison": None, "ranking": None, "route": Route.CERTIFIED,
-        }).model_dump())
-        return self._probe(p, probe)
 
     # ---------------------------------------------------------------- exploratory
     def execute_sql(self, token: str, sql: str, params: dict, snapshot_id: str, logical_id: str,
@@ -262,18 +314,17 @@ class ExecutorCore:
         except Unauthorized as e:
             self.audit.record("access.denied", p.principal_ref, run_id=run_id, reason=str(e))
             raise Forbidden(str(e)) from None
+        if self.store.is_cancelled(run_id):
+            raise QueryCancelled("run cancelled")
         self._budget(p, run_id)
         rid = self._reserve(p, shape.request, run_id)
         try:
-            res = self.db.run(p, sql, params, snapshot_id, logical_id=f"{run_id}:{logical_id}", run_id=run_id)
-            pop = self.db.run(p, shape.population_sql, {k: v for k, v in params.items()
-                                                       if f"${k}" in shape.population_sql},
-                              snapshot_id, logical_id=f"{run_id}:{logical_id}:population", run_id=run_id)
-        except InProgress as e:
-            self.store.release_reservation(rid)
-            raise Busy(str(e)) from None
-        except BaseException:
-            self.store.release_reservation(rid)
+            res = self._run(p, sql, params, snapshot_id, f"{run_id}:{logical_id}", run_id)
+            pop = self._run(p, shape.population_sql, {k: v for k, v in params.items()
+                                                     if f"${k}" in shape.population_sql},
+                            snapshot_id, f"{run_id}:{logical_id}:population", run_id)
+        except BaseException as e:
+            self._release_and_map(rid, e)
             raise
         sizes = {tuple(r[a] for a in shape.group_aliases): r["_population"] for r in pop.rows}
         rows = [{**r, "_population": sizes.get(tuple(r.get(a) for a in shape.group_aliases), 0)} for r in res.rows]
@@ -282,10 +333,16 @@ class ExecutorCore:
         self.audit.record("query.executed", p.principal_ref, run_id=run_id, query_id=res.query_id,
                           route="exploratory", sql_hash=res.sql_hash, snapshot_id=snapshot_id,
                           suppressed=out.suppressed, metric_id=shape.request.metric_id,
-                          filters=[f.model_dump(mode="json") for f in shape.request.filters])
+                          filters=[f.model_dump(mode="json") for f in shape.request.filters],
+                          executor=self.instance_id)
         return ExecResult(res.query_id, snapshot_id, list(res.columns), out.rows, res.sql_hash, out.notes,
                           replayed=res.replayed)
 
     def cancel(self, token: str, run_id: str) -> bool:
-        self.authenticate(token, run_id)
-        return self.db.cancel(run_id)
+        """Cross-replica: the request is recorded in the shared store; whichever replica runs the
+        statement sees it within ~0.2 s and interrupts it. A local statement is interrupted now."""
+        _, p = self.authenticate(token, run_id)
+        self.store.request_cancel(run_id)
+        self.audit.record("run.cancel_requested", p.principal_ref, run_id=run_id, executor=self.instance_id)
+        self.db.cancel(run_id)
+        return True

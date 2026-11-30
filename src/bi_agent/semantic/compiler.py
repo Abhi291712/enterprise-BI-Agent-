@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from bi_agent.contracts import AnalyticalRequest, FilterOp, ProposalRejected
-from bi_agent.semantic.registry import DIMENSIONS, POPULATION_COLUMN, Metric, metric
+from bi_agent.semantic.registry import DATE_COLUMN, DIMENSIONS, POPULATION_COLUMN, Metric, metric
+
+MIN_GROUP = 10  # mirrors privacy.disclosure.MIN_GROUP (kept here to avoid an import cycle)
 
 GRANULARITY = {"day": "day", "month": "month", "quarter": "quarter", "year": "year"}
 
@@ -119,8 +121,68 @@ def compile_request(req: AnalyticalRequest) -> CompiledQuery:
         + " GROUP BY " + ", ".join(group)
     )
     if req.ranking:
+        # v1.2.3: rank only groups that may be disclosed. Ranking before suppression would reveal
+        # where a hidden small group sits in the order even though its value is blanked.
+        if disclosure:
+            sql += f" HAVING MAX(f.{POPULATION_COLUMN[m.fact_table]}) >= {MIN_GROUP}"
         sql += f" ORDER BY value {req.ranking.order.upper()} LIMIT {int(req.ranking.limit)}"
     else:
         sql += " ORDER BY " + ", ".join(group)
     return CompiledQuery(sql=sql, params=params, metric_id=m.metric_id, metric_version=m.version,
                          output_columns=out_cols, disclosure_column=disclosure)
+
+
+# ---------------------------------------------------------------------------------------------
+# Privacy probe (v1.2.3): population of the DIFFERENCE between the new request and earlier ones.
+_ALIAS = {"dim_region": "r", "dim_product": "p", "dim_segment": "s"}
+
+
+def _predicate(r: AnalyticalRequest, tag: str, date_col: str, params: dict, dim_expr) -> str:
+    start, end = _range(r)
+    params[f"{tag}_s"], params[f"{tag}_e"] = start, end
+    parts = [f"f.{date_col} >= ${tag}_s", f"f.{date_col} < ${tag}_e"]
+    for fi, f in enumerate(r.filters):
+        names = []
+        for vi, v in enumerate(f.values):
+            params[f"{tag}_{fi}_{vi}"] = v
+            names.append(f"${tag}_{fi}_{vi}")
+        parts.append(f"{dim_expr(f.dimension)} {'IN' if f.op == FilterOp.IN else 'NOT IN'} ({', '.join(names)})")
+    return "(" + " AND ".join(parts) + ")"
+
+
+def region_population_sql(req: AnalyticalRequest, fact_table: str,
+                          prior: list[AnalyticalRequest]) -> tuple[str, dict]:
+    """One statement: for each earlier request H, the smallest group population (at the new
+    request's grouping) of the regions H minus R and R minus H. A small non-empty region means the
+    two answers could be subtracted to reveal a group under the minimum size. This covers changes
+    to several dimensions at once, IN/NOT IN mixes, nested or overlapping periods and different
+    metrics on the same fact table - every pairwise difference, not one hand-written case.
+
+    Executor-internal and trusted: it uses UNION ALL, which the model-facing validator forbids.
+    """
+    schema = snapshot_schema(req.snapshot_id)
+    pop, date_col = POPULATION_COLUMN[fact_table], DATE_COLUMN[fact_table]
+    joins: dict[str, str] = {}
+
+    def dim_expr(name: str) -> str:
+        d = DIMENSIONS[name]
+        if d.join_key is None:
+            return f"f.{d.column}"
+        a = _ALIAS[d.table]
+        joins[d.table] = f"JOIN {schema}.{d.table} AS {a} ON f.{d.join_key} = {a}.{d.join_key}"
+        return f"{a}.{d.column}"
+
+    params: dict[str, object] = {}
+    group = [dim_expr(d) for d in req.dimensions]
+    r_pred = _predicate(req, "r", date_col, params, dim_expr)
+    branches = []
+    for i, h in enumerate(prior):
+        h_pred = _predicate(h, f"h{i}", date_col, params, dim_expr)
+        for inc, exc in ((h_pred, r_pred), (r_pred, h_pred)):
+            branches.append((i, inc, exc))
+    group_sql = (" GROUP BY " + ", ".join(group)) if group else ""
+    join_sql = " ".join(joins[t] for t in sorted(joins))
+    parts = [f"SELECT {i} AS k, MAX(f.{pop}) AS p FROM {schema}.{fact_table} AS f {join_sql} "
+             f"WHERE {inc} AND NOT {exc}{group_sql}" for i, inc, exc in branches]
+    sql = "SELECT k, MIN(p) AS p FROM (" + " UNION ALL ".join(parts) + ") AS u WHERE p IS NOT NULL GROUP BY k"
+    return sql, params

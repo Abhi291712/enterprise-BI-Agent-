@@ -26,9 +26,47 @@ from datetime import date
 from sqlglot import exp
 
 from bi_agent.contracts import AnalyticalRequest, Filter, FilterOp, Route
-from bi_agent.semantic.registry import DATE_COLUMN, DIMENSIONS, METRICS, POPULATION_COLUMN
+from bi_agent.semantic.registry import DATE_COLUMN, DIMENSIONS, METRICS, POPULATION_COLUMN, TABLE_COLUMNS
 
 RESERVED = "_population"
+RESERVED_OUTPUT = {RESERVED, "suppressed", "period_start"}
+NON_MEASURE = {"case_id", "region_id", "product_id", "segment_id"}
+# Measure columns per fact: everything that is not a key or the date column.
+MEASURES = {t: frozenset(c for c in cols if c not in NON_MEASURE and c != DATE_COLUMN.get(t))
+            for t, cols in TABLE_COLUMNS.items() if t in POPULATION_COLUMN}
+ARITH = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Paren, exp.Neg)
+CASTABLE = {"DOUBLE", "DECIMAL", "FLOAT", "NUMERIC", "BIGINT"}
+
+
+def _check_value(e: exp.Expression, fact_alias: str, measures: frozenset[str], inside_agg: bool) -> None:
+    """Closed grammar for exploratory measures. Anything not listed is refused, in particular
+    CASE / IF / FILTER (conditional aggregation computes a SUBGROUP whose population was never
+    checked), DISTINCT, string functions and window functions."""
+    if isinstance(e, VALUE_AGGS):
+        if inside_agg:
+            raise UnsafeQuery("nested aggregates are not allowed")
+        arg = e.this
+        if isinstance(e, exp.Count) and isinstance(arg, exp.Distinct):
+            raise UnsafeQuery("COUNT(DISTINCT ...) is not allowed in exploratory SQL")
+        if not (isinstance(arg, exp.Column) and arg.table == fact_alias and arg.name in measures):
+            raise UnsafeQuery("aggregates must be applied directly to an approved measure column "
+                              "(conditional aggregation is not allowed)")
+        return
+    if isinstance(e, exp.Literal):
+        if e.is_string:
+            raise UnsafeQuery("string literals are not allowed in measures")
+        return
+    if isinstance(e, ARITH):
+        for child in e.iter_expressions():
+            _check_value(child, fact_alias, measures, inside_agg)
+        return
+    if isinstance(e, exp.Cast) and e.to.this.name.upper() in CASTABLE:
+        _check_value(e.this, fact_alias, measures, inside_agg)
+        return
+    if isinstance(e, exp.Nullif) and isinstance(e.expression, exp.Literal) and not e.expression.is_string:
+        _check_value(e.this, fact_alias, measures, inside_agg)
+        return
+    raise UnsafeQuery(f"{type(e).__name__} is not allowed in an exploratory measure")
 VALUE_AGGS = (exp.Sum, exp.Avg, exp.Count)
 # The certified metric whose differencing history an exploratory query over this fact joins.
 TABLE_METRIC = {"fact_daily_card_revenue": METRICS["net_card_revenue"],
@@ -89,6 +127,10 @@ def analyze(tree: exp.Select, snapshot_schema: str, params: dict, snapshot_id: s
     if group is None or not group.expressions:
         raise UnsafeQuery("exploratory SQL must aggregate with GROUP BY over certified dimensions")
     out_names = [s.alias_or_name for s in selects]
+    if len({n.lower() for n in out_names}) != len(out_names):
+        raise UnsafeQuery("output column names must be unique")
+    if any(n.lower() in RESERVED_OUTPUT for n in out_names):
+        raise UnsafeQuery("output column name is reserved")
     group_idx: list[int] = []
     for g in group.expressions:
         if isinstance(g, exp.Literal) and not g.is_string:
@@ -112,7 +154,8 @@ def analyze(tree: exp.Select, snapshot_schema: str, params: dict, snapshot_id: s
         dims.append(d.name)
         group_exprs.append(e)
 
-    # ---- every non-group output must be an aggregate
+    # ---- every non-group output must match the closed aggregate grammar (v1.2.3)
+    measures = MEASURES[fact]
     value_cols = []
     for k, s in enumerate(selects):
         if k in group_idx:
@@ -120,12 +163,24 @@ def analyze(tree: exp.Select, snapshot_schema: str, params: dict, snapshot_id: s
         inner = s.unalias()
         if not inner.find(*VALUE_AGGS):
             raise UnsafeQuery(f"{s.alias_or_name} must be an aggregate")
-        for c in inner.find_all(exp.Column):
-            if not c.find_ancestor(*VALUE_AGGS):
-                raise UnsafeQuery(f"{s.alias_or_name} uses a column outside an aggregate")
+        _check_value(inner, fact_alias, measures, inside_agg=False)
         value_cols.append(s.alias_or_name)
     if not value_cols:
         raise UnsafeQuery("exploratory SQL must return at least one aggregate")
+
+    # ---- ORDER BY may use grouping keys only: ordering by a measure would reveal the rank of a
+    # suppressed group even though its value is blanked
+    order = tree.args.get("order")
+    for o in (order.expressions if order else []):
+        e = o.this
+        if isinstance(e, exp.Literal) and not e.is_string:
+            ok = int(e.this) - 1 in group_idx
+        elif isinstance(e, exp.Column) and not e.table:
+            ok = e.name in out_names and out_names.index(e.name) in group_idx
+        else:
+            ok = any(e == selects[i].unalias() for i in group_idx)
+        if not ok:
+            raise UnsafeQuery("ORDER BY may only use grouping keys (ranking by a measure can reveal hidden groups)")
 
     # ---- WHERE: closed predicate shapes only
     where = tree.args.get("where")

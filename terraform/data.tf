@@ -29,7 +29,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
       prefix = "results/"
     }
     expiration {
-      days = 30
+      days = var.result_artifact_retention_days
+    }
+  }
+
+  # Approved reports are business records: kept for the records-retention period, then expired.
+  rule {
+    id     = "report-record-retention"
+    status = "Enabled"
+    filter {
+      prefix = "reports/"
+    }
+    expiration {
+      days = var.report_retention_days
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 30
     }
   }
 }

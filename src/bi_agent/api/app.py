@@ -84,7 +84,7 @@ def create_app(stack: Stack | None = None, sync: bool | None = None) -> FastAPI:
     pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bi-run")
     feedback = FeedbackLoop(agent.retriever)
     reports = ReportService(agent.store)
-    app = FastAPI(title="Enterprise BI Agent", version="1.2.2")
+    app = FastAPI(title="Enterprise BI Agent", version="1.2.3")
     app.state.stack, app.state.feedback, app.state.reports = stack, feedback, reports
     if stack.idp is not None:  # local mode: demo login lives in its own app object, not in the API
         forbid_demo("the in-process demo login")

@@ -122,3 +122,19 @@ def test_security_store_secret_is_executor_only(docs):
 def test_tasks_run_in_production_mode():
     app = (TF / "app.tf").read_text()
     assert app.count('"BI_AGENT_ENV", value = "production"') == 2
+
+
+# ---------------------------------------------------------------- v1.2.3
+def test_report_worker_has_its_own_secretless_execution_role():
+    app = (TF / "app.tf").read_text()
+    worker = app[app.index('resource "aws_ecs_task_definition" "report_worker"'):]
+    worker = worker[:worker.index("container_definitions")]
+    assert "aws_iam_role.execution_worker.arn" in worker
+    sec = (TF / "security.tf").read_text()
+    assert 'resource "aws_iam_role_policy" "execution_worker' not in sec  # no secrets policy attached
+
+
+def test_artifact_retention_rules():
+    data = (TF / "data.tf").read_text()
+    assert "result_artifact_retention_days" in data and "report_retention_days" in data
+    assert 'prefix = "reports/"' in data and 'prefix = "results/"' in data

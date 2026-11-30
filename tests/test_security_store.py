@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from bi_agent.executor_service.store import InProgress, Refused, open_store
+from bi_agent.executor_service.store import InProgress, LeaseLost, Refused, open_store
 
 PG = os.environ.get("BI_AGENT_TEST_POSTGRES_URL")
 BACKENDS = ["sqlite"] + (["postgres"] if PG else [])
@@ -77,22 +77,88 @@ def test_state_survives_restart(url):
     s1 = open_store(url)
     principal, key = f"p-{uuid.uuid4().hex}", f"k-{uuid.uuid4().hex}"
     s1.commit_reservation(s1.reserve(principal, {"a": 1}, lambda h: None))
-    assert s1.ledger_begin(key) is None
-    s1.ledger_complete(key, {"rows": [1]})
+    payload, claim = s1.ledger_begin(key, "A")
+    assert payload is None
+    s1.ledger_complete(claim, {"rows": [1]})
     del s1
     s2 = open_store(url)  # "restarted replica"
     assert s2.history(principal) == [{"a": 1}]
-    assert s2.ledger_begin(key) == {"rows": [1]}
+    assert s2.ledger_begin(key, "B") == ({"rows": [1]}, None)
 
 
 def test_ledger_claims_and_abort(url):
     s = open_store(url)
     key = f"k-{uuid.uuid4().hex}"
-    assert s.ledger_begin(key) is None
+    _, claim = s.ledger_begin(key, "A")
     with pytest.raises(InProgress):
-        s.ledger_begin(key)  # same logical query running elsewhere
-    s.ledger_abort(key)
-    assert s.ledger_begin(key) is None  # retake after failure
+        s.ledger_begin(key, "B")  # same logical query running elsewhere, lease still live
+    s.ledger_abort(claim)
+    assert s.ledger_begin(key, "B")[1] is not None  # retake after failure
+
+
+def test_lease_takeover_fences_out_the_old_owner(url):
+    """A slow (not crashed) owner whose lease expired can neither renew nor complete."""
+    s = open_store(url)
+    key = f"k-{uuid.uuid4().hex}"
+    _, old = s.ledger_begin(key, "A", lease_s=0.05)
+    s.ledger_set_statement(old, "stmt-1")
+    time.sleep(0.1)
+    _, new = s.ledger_begin(key, "B")
+    assert new.fence == old.fence + 1 and new.previous_statement == "stmt-1"  # successor reconciles
+    with pytest.raises(LeaseLost):
+        s.ledger_heartbeat(old)
+    with pytest.raises(LeaseLost):
+        s.ledger_complete(old, {"rows": ["stale"]})
+    s.ledger_complete(new, {"rows": ["fresh"]})
+    assert s.ledger_begin(key, "C")[0] == {"rows": ["fresh"]}
+
+
+def test_cancel_is_visible_to_every_connection(url):
+    a, b = open_store(url), open_store(url)
+    run = uuid.uuid4().hex
+    assert not b.is_cancelled(run)
+    a.request_cancel(run)
+    assert b.is_cancelled(run)
+
+
+def test_statement_budget_and_shared_deadline(url):
+    s = open_store(url)
+    run = uuid.uuid4().hex
+    assert s.consume_statements(run, 3, limit=4, deadline_s=60) > 59
+    with pytest.raises(Refused, match="statement budget"):
+        s.consume_statements(run, 2, limit=4, deadline_s=60)
+    s.consume_statements(run, 1, limit=4, deadline_s=60)
+    run2 = uuid.uuid4().hex
+    s.consume_statements(run2, 1, limit=10, deadline_s=0.05)
+    time.sleep(0.1)
+    with pytest.raises(Refused, match="deadline"):
+        s.consume_statements(run2, 1, limit=10, deadline_s=0.05)
+
+
+def test_entitlements_persist_and_version(url):
+    s = open_store(url)
+    sub = f"u-{uuid.uuid4().hex}"
+    assert s.entitlement_put(sub, {"roles": ["a"], "permission_version": 1}, True) == 1
+    assert s.entitlement_put(sub, {"roles": ["a"]}, True, only_if_absent=True) == 1  # seeding never overwrites
+    assert s.entitlement_put(sub, {"roles": ["b"]}, True) == 2
+    s.entitlement_put(sub, None, False)
+    body, version, active = open_store(url).entitlement_get(sub)
+    assert (body, version, active) == (None, 3, False)
+
+
+def test_audit_chain_is_shared_and_verifiable(url):
+    a, b = open_store(url), open_store(url)
+    a.audit_append("x", "p1", {"n": 1})
+    b.audit_append("y", "p2", {"n": 2})
+    events = a.audit_events()
+    assert [e["kind"] for e in events][-2:] == ["x", "y"] and a.audit_verify()
+
+
+def test_purge_retention(url):
+    s = open_store(url)
+    s.use_token(f"j-{uuid.uuid4().hex}", 12, time.time() - 10)  # already expired
+    out = s.purge()
+    assert out["token_uses"] >= 1 and "privacy_history" in out
 
 
 def test_released_reservation_is_forgotten(url):

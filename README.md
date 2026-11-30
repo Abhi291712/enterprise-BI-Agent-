@@ -1,4 +1,4 @@
-# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2.2)
+# Enterprise BI & Text-to-SQL Agent (AWS reference architecture v1.2.3, design frozen)
 
 A governed natural-language analytics agent for a US regional bank. Business users ask questions in plain
 English across a multi-turn conversation; the agent turns them into **certified metric requests** (compiled
@@ -10,7 +10,9 @@ The design is in [`docs/architecture.md`](docs/architecture.md) (master architec
 as an independently enforced service), and [`docs/v1.2.2-security-hardening.md`](docs/v1.2.2-security-hardening.md)
 (exploratory disclosure control, shared transactional security store across executor replicas, case-level
 isolation, fail-closed production mode, budgets, artifact authorization, identity-context trust policy; with
-actual test results and an exact local-vs-AWS table). This repository implements it end to end against a local
+actual test results and an exact local-vs-AWS table), and [`docs/v1.2.3-hardening.md`](docs/v1.2.3-hardening.md)
+(strict exploratory measures, pairwise differencing, physical budgets, fencing, cross-replica cancel,
+persistent entitlements/audit, retention). This repository implements it end to end against a local
 synthetic warehouse.
 
 **Shape:** a modular monolith (API, LangGraph agent, conversation, schema RAG, semantic compiler) with two
@@ -132,9 +134,9 @@ that a real model is accurate.
   tokens, separate `executor_task` and `query` roles) but not wired to AWS.
 - The disclosure population uses max daily distinct customers as a proxy; production needs privacy-aware
   distinct counts in the marts.
-- Executor security state (privacy history, reservations, idempotency ledger, token uses, budgets) is in a shared
-  transactional store (PostgreSQL / SQLite). Conversations, entitlements, the result cache and audit are still
-  in-memory per process; Aurora, the durable LangGraph checkpointer and the SQS worker loop are the production path.
+- Executor security state (privacy history, reservations, idempotency ledger with fencing, token uses, budgets,
+  cancel requests, entitlements, audit) is in a shared transactional store (PostgreSQL / SQLite). Conversations,
+  LangGraph checkpoints and the result cache are still in-memory per process; Aurora, the durable LangGraph checkpointer and the SQS worker loop are the production path.
 - `BI_AGENT_ENV=production` fails closed and cannot start until the enterprise identity (Identity Center) and
   Redshift Data API adapters exist. Full list: [`docs/v1.2.2-security-hardening.md`](docs/v1.2.2-security-hardening.md) §5.
 - Reports render HTML; PDF export and QuickSight integration are not implemented.

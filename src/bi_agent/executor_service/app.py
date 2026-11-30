@@ -66,7 +66,7 @@ def create_executor_app(core: ExecutorCore, service_secret: str | None = None) -
     secret = service_secret or config_secret("BI_AGENT_EXECUTOR_SERVICE_SECRET")
     if not secret:
         raise RuntimeError("BI_AGENT_EXECUTOR_SERVICE_SECRET must be set")
-    app = FastAPI(title="BI agent SQL executor", version="1.2.2")
+    app = FastAPI(title="BI agent SQL executor", version="1.2.3")
     app.state.core = core
 
     def service_auth(x_service_auth: str | None = Header(None, alias="X-Service-Auth")) -> None:

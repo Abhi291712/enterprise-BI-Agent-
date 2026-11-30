@@ -228,7 +228,7 @@ resource "aws_ecs_task_definition" "report_worker" {
   network_mode             = "awsvpc"
   cpu                      = "512"
   memory                   = "1024"
-  execution_role_arn       = aws_iam_role.execution.arn
+  execution_role_arn       = aws_iam_role.execution_worker.arn
   task_role_arn            = aws_iam_role.report_worker.arn
 
   runtime_platform {

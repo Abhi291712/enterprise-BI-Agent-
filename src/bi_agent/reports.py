@@ -15,6 +15,7 @@ from enum import Enum
 
 from bi_agent.conversation.store import ConversationStore
 from bi_agent.security.authz import Principal
+from bi_agent.semantic.registry import METRICS
 
 APPROVAL_TTL = timedelta(days=7)
 
@@ -41,6 +42,8 @@ class Report:
     # Data scope of the contents (the requester's RLS scope when the results were produced).
     scope_states: frozenset[str] | None = None
     scope_products: frozenset[str] | None = None
+    metric_ids: frozenset[str] = frozenset()   # metrics whose data the report contains
+    case_ids: frozenset[str] = frozenset()     # investigation cases whose data the report contains
 
 
 def _covers(mine: frozenset[str] | None, theirs: frozenset[str] | None) -> bool:
@@ -51,8 +54,16 @@ def _covers(mine: frozenset[str] | None, theirs: frozenset[str] | None) -> bool:
 
 
 def can_read(principal: Principal, rep: "Report") -> bool:
-    return _covers(principal.allowed_states, rep.scope_states) and \
-        _covers(principal.allowed_products, rep.scope_products)
+    """The reader must be entitled to EVERYTHING the report may contain: state and product scope,
+    the roles of every restricted metric in it, and every investigation case in it (v1.2.3)."""
+    if not (_covers(principal.allowed_states, rep.scope_states)
+            and _covers(principal.allowed_products, rep.scope_products)):
+        return False
+    for mid in rep.metric_ids:
+        m = METRICS.get(mid)
+        if m is None or (m.restricted_roles and not (principal.roles & set(m.restricted_roles))):
+            return False
+    return rep.case_ids <= principal.fraud_cases
 
 
 class ReportError(PermissionError):
@@ -82,7 +93,11 @@ class ReportService:
                "<p><strong>DRAFT - not approved for distribution.</strong></p>" + "".join(sections) + "</body></html>")
         rep = Report(f"rep_{uuid.uuid4().hex[:10]}", principal.principal_ref, principal.permission_version,
                      list(result_ids), title, doc, scope_states=principal.allowed_states,
-                     scope_products=principal.allowed_products)
+                     scope_products=principal.allowed_products,
+                     metric_ids=frozenset(self.store.results[r].metric_id for r in result_ids
+                                          if self.store.results[r].metric_id),
+                     case_ids=frozenset(self.store.results[r].case_id for r in result_ids
+                                        if self.store.results[r].case_id))
         self.reports[rep.report_id] = rep
         return rep
 

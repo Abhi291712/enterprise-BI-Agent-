@@ -85,7 +85,7 @@ class ExchangeIn(BaseModel):
 def create_idp_app(idp: IdentityProvider | None = None) -> FastAPI:
     forbid_demo("the demo identity provider (username-only login)")
     idp = idp or IdentityProvider()
-    app = FastAPI(title="Demo identity provider", version="1.2.2")
+    app = FastAPI(title="Demo identity provider", version="1.2.3")
     app.state.idp = idp
 
     @app.get("/public-key")

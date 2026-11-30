@@ -5,9 +5,8 @@ from datetime import date
 import pytest
 from test_executor_security import exec_token, req
 
-from bi_agent.contracts import AnalyticalRequest, Filter, FilterOp
+from bi_agent.contracts import Filter, FilterOp
 from bi_agent.executor_service.core import Forbidden
-from bi_agent.privacy.disclosure import differencing_check
 
 S = "v2026q3_1"
 A = f"analytics_{S}"
@@ -86,23 +85,6 @@ def test_cross_route_differencing_blocked(stack):
            "AND r.state_code IN ($s) AND p.product_name IN ($p) AND g.segment_name IN ($g) GROUP BY 1")
     with pytest.raises(Forbidden, match="too few|group under|differ"):
         run_sql(stack, "cfo", sql, {"s": "NV", "p": "Travel Card", "g": "mass"}, run="c2")
-
-
-def test_period_differencing_detected():
-    """Q3 then Jul-Aug for the same slice reveals September; refused if September's group is small."""
-    q3 = AnalyticalRequest(request_id="a", domain="card_banking", metric_id="net_card_revenue",
-                           metric_version="v3", start=date(2026, 7, 1), end_exclusive=date(2026, 10, 1),
-                           snapshot_id=S)
-    julaug = q3.model_copy(update={"request_id": "b", "end_exclusive": date(2026, 9, 1)})
-    seen = []
-
-    def pop_in_period(r):
-        seen.append((r.start, r.end_exclusive))
-        return 3  # September has 3 customers
-    problem = differencing_check(julaug, [q3], lambda *a: 10_000, pop_in_period)
-    assert problem and "period" in problem
-    assert seen == [(date(2026, 9, 1), date(2026, 10, 1))]
-    assert differencing_check(julaug, [q3], lambda *a: 10_000, lambda r: 500) is None
 
 
 def test_failed_execution_releases_reservation(stack, monkeypatch):

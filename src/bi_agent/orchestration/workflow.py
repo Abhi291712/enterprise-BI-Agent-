@@ -553,7 +553,7 @@ class Agent:
             result = StoredResult(f"res_{uuid.uuid4().hex[:10]}", req.request_id, tc.principal.principal_ref,
                                   tc.principal.permission_version, req.snapshot_id, answer["rows"],
                                   list(answer["rows"][0].keys()) if answer["rows"] else [], list(tc.query_ids),
-                                  answer["route"])
+                                  answer["route"], metric_id=req.metric_id, case_id=req.case_id)
         is_viz = final.get("status") == "viz"
         self.store.finish_turn(c, turn, TurnStatus.SUCCEEDED, answer,
                                request=None if is_viz or final.get("status") == "report" else req, result=result)

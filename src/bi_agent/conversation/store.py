@@ -99,6 +99,8 @@ class StoredResult:
     query_ids: list[str]
     route: str
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    metric_id: str | None = None   # drives restricted-metric checks on report readers (v1.2.3)
+    case_id: str | None = None
 
 
 class ConversationStore:

@@ -446,6 +446,13 @@ Exploratory disclosure control, a shared transactional security store across exe
 fraud isolation, fail-closed production mode, execution budgets, artifact authorization and an identity-context
 trust policy. Actual test results and the local-vs-AWS table: `docs/v1.2.2-security-hardening.md`.
 
+## v1.2.3 amendment — hardening (no architecture change)
+
+Strict exploratory measure grammar, disclosure-safe ranking, pairwise region-population differencing,
+physical statement budget and shared run deadline, lease and fencing on the idempotency ledger,
+cross-replica cancellation, persistent entitlements and audit, restricted-metric report access, a separate
+worker execution role, and a retention policy. Details: `docs/v1.2.3-hardening.md`.
+
 ## 16 Global Enterprise Scaling Strategy (design only)
 
 > **Architecture status: frozen.** The design and the service boundaries are frozen: a modular monolith

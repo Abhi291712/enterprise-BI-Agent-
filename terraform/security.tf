@@ -215,6 +215,18 @@ resource "aws_iam_role_policy" "execution_executor_secrets" {
   policy = data.aws_iam_policy_document.execution_executor_secrets.json
 }
 
+# v1.2.3: the report worker gets its own execution role with NO secrets: it previously shared the
+# API's execution role, which can read the API's token-exchange client secret.
+resource "aws_iam_role" "execution_worker" {
+  name               = "bi-agent-${var.environment}-execution-worker"
+  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "execution_worker" {
+  role       = aws_iam_role.execution_worker.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
 resource "aws_iam_role_policy" "execution_secrets" {
   role   = aws_iam_role.execution.id
   policy = data.aws_iam_policy_document.execution_secrets.json
