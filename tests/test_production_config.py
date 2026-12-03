@@ -52,7 +52,7 @@ def test_executor_requires_shared_postgres_store(prod):
     with pytest.raises(InsecureConfiguration, match="postgresql"):
         build_executor_core(key, None, None)
     with pytest.raises(InsecureConfiguration, match="postgresql"):
-        build_executor_core(key, None, "sqlite:////tmp/x.db")
+        build_executor_core(key, None, "sqlite:///Z:/no/such/dir/x.db")  # never opened: rejected first
 
 
 def test_secret_rules(prod):

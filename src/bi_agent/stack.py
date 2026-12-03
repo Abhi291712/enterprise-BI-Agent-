@@ -46,9 +46,10 @@ class Stack:
 
 
 def build_executor_core(idp_public_key, db_path: str | None = None, store_url: str | None = None) -> ExecutorCore:
-    store = open_store(store_url) if store_url else None
+    # Fail closed BEFORE touching any store: a rejected configuration must not open or create files.
     if is_production() and not (store_url or "").startswith(("postgresql://", "postgres://")):
         raise InsecureConfiguration("production requires BI_AGENT_SECURITY_STORE=postgresql://... (shared store)")
+    store = open_store(store_url) if store_url else None
     return ExecutorCore(seed(db_path or ":memory:"), TokenVerifier(idp_public_key, EXECUTOR_AUDIENCE), store=store)
 
 
