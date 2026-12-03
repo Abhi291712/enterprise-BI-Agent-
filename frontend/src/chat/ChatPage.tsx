@@ -78,14 +78,16 @@ export function ChatPage({ me, onReportCreated }: { me: Me; onReportCreated: () 
     } catch (e) {
       setMsgs((m) => [...m, { kind: "error", text: friendly(e) }]);
     } finally {
-      setBusyRun(null);
-      setSteps([]);
+      // Refresh the conversation version BEFORE re-enabling input: a question sent with a stale
+      // version is rejected with 409 (optimistic concurrency), which slow networks exposed.
       try {
         const c = await api.conversation(conv.id);
         setConv({ id: conv.id, version: c.conversation_version });
       } catch {
         /* next submit will surface any problem */
       }
+      setBusyRun(null);
+      setSteps([]);
     }
   }
 

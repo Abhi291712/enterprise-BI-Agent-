@@ -81,6 +81,24 @@ def main():
         expect(page.locator(".answer").last).to_contain_text("All authorized data", timeout=T)
         print("PASS context chip removed")
 
+        # regression: slow version refresh must not let a follow-up go out with a stale
+        # conversation_version (409). Delay that GET in the browser and ask immediately.
+        slow = browser.new_page()
+        slow.add_init_script("""
+          const f = window.fetch.bind(window);
+          window.fetch = async (u, i) => {
+            if (/\\/v1\\/conversations\\/[^/]+$/.test(String(u)) && (!i || !i.method || i.method === "GET"))
+              await new Promise(r => setTimeout(r, 2500));
+            return f(u, i);
+          };""")
+        slow.goto(BASE)
+        slow.get_by_text("Chief Financial Officer").click()
+        ask(slow, "Card revenue in California for Q3 2026")
+        expect(slow.locator(".answer").last).to_contain_text("$17.6M", timeout=T)
+        ask(slow, "Include Texas")
+        expect(slow.locator(".clarify .options button", has_text="side by side")).to_be_visible(timeout=T)
+        print("PASS follow-up on a slow network (no stale-version conflict)")
+
         assert not errors, f"page errors: {errors}"
         browser.close()
     print("ui smoke: all checks passed")
