@@ -30,15 +30,21 @@ redirects, validates the fixed upstream origin and limits routes. It does not au
 all authorization stays with the existing API and isolated executor. Streaming is limited
 by the Vercel function's 60-second duration and plan/platform limits; check reconnect with
 Last-Event-ID. No automatic retries of mutations. Check upstream logs and configure abuse
-protection and monitoring before sharing a preview.
+protection and monitoring before sharing a preview. The proxy does not forward the client IP, so
+backend rate limits see Vercel's address: rate-limit per demo user (bearer token) on the backend,
+and rely on Vercel deployment protection for who can reach the page at all.
+
+The demo backend must run in development mode (`BI_AGENT_ENV` unset): production mode refuses to
+start the demo IdP by design. Single-process mode keeps the executor in the same process as the
+API, so it demonstrates the features, not the isolation.
 
 ## Validate locally
 ```sh
 cd frontend
 npm ci
 npm run build
-npm test
-node --test tests/vercel-proxy.test.mjs
+npm test            # UI tests (Vitest) + proxy tests (node:test)
+npm run test:proxy  # proxy tests only
 ```
 If a lockfile is unavailable, use npm install instead of npm ci. Use the existing
 README for local FastAPI/Vite or Docker Compose. Vercel deployment, real backend connectivity,

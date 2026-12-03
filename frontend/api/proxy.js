@@ -75,4 +75,11 @@ export async function proxy(request, env = process.env, send = fetch) {
   }
 }
 
-export default { fetch: request => proxy(request) };
+// Vercel Node.js functions: one handler per HTTP method (Web Request/Response signature).
+const handler = request => proxy(request);
+export const GET = handler;
+export const POST = handler;
+export const PUT = handler;
+export const PATCH = handler;
+export const DELETE = handler;
+export default { fetch: handler };
