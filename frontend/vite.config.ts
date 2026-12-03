@@ -11,5 +11,6 @@ export default defineConfig({
     port: 5173,
     proxy: { "/v1": api, "/idp": api, "/health": api },
   },
-  test: { environment: "jsdom", globals: false },
+  // Vitest runs only the UI tests; the Vercel proxy tests use node:test (npm run test:proxy).
+  test: { environment: "jsdom", globals: false, include: ["src/**/*.test.{ts,tsx}"] },
 });
